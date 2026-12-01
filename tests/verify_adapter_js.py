@@ -66,6 +66,7 @@ globalThis.document = {
 STUB_HISTORY = r"""
 const mkRow = cells => ({
   innerText: cells.join(' '),
+  children: cells.map(c => ({innerText: c})),
   querySelectorAll: sel => (sel === 'div.cell'
     ? cells.map(c => ({innerText: c}))
     : []),
@@ -484,6 +485,39 @@ def main():
                                {'source_product_id': SOURCE_ID}), check_history,
                        page=('v2-dd.chengji-inc.com', '/move/move_history', ''),
                        stub=STUB_HISTORY))
+
+    for outcome, label in [('skipped', '跳过复制'), ('failed', '复制失败'),
+                           ('pending', '正在复制中')]:
+        stub = STUB_HISTORY.replace("'审核通过', '已成功复制'",
+                                    "'审核通过', '" + label + "'").replace(
+            '商品ID： 3853454064050373417', '商品ID： --')
+        results.append(run('read_history_' + outcome,
+                           extract(pages.read_history_product_id,
+                                   {'source_product_id': SOURCE_ID}),
+                           lambda d, expected=outcome: d.get('outcome') == expected
+                           and d.get('product_id') is None,
+                           page=('v2-dd.chengji-inc.com', '/move/move_history', ''),
+                           stub=stub))
+    # 草稿失败说明不能覆盖一个真实存在的目标 ID。
+    results.append(run('read_history_draft_has_id',
+                       extract(pages.read_history_product_id, {'source_product_id': SOURCE_ID}),
+                       lambda d: d.get('outcome') == 'copied' and d.get('product_id') == PID,
+                       page=('v2-dd.chengji-inc.com', '/move/move_history', ''),
+                       stub=STUB_HISTORY.replace("'审核通过', '已成功复制'",
+                           "'审核通过', '已成功复制 生产企业名称未填写，导致复制失败，系统自动放至草稿箱'")))
+    results.append(run('read_history_empty_is_unknown',
+                       extract(pages.read_history_product_id, {'source_product_id': SOURCE_ID}),
+                       lambda d: d.get('outcome') == 'not_observed' and d.get('product_id') is None,
+                       page=('v2-dd.chengji-inc.com', '/move/move_history', ''),
+                       stub=STUB_HISTORY.replace('return historyRows;', 'return [];').replace('共 1 条', '共 0 条')))
+    for total in (1, 2):
+        results.append(run('read_history_duplicate_dom_total_' + str(total),
+                           extract(pages.read_history_product_id, {'source_product_id': SOURCE_ID}),
+                           lambda d, n=total: (d.get('product_id') == PID if n == 1
+                                               else d.get('status') == 'layout_changed'),
+                           page=('v2-dd.chengji-inc.com', '/move/move_history', ''),
+                           stub=STUB_HISTORY.replace('return historyRows;', 'return [historyRows[0], historyRows[0]];')
+                           .replace('共 1 条', '共 ' + str(total) + ' 条')))
 
     def check_history_prefix(d):
         """短 ID 不能命中长 ID 的前缀。"""

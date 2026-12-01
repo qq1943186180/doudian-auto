@@ -838,21 +838,41 @@ const srcRe=new RegExp('源ID[:：]['+WS+']*'+p.source_product_id+'(?![0-9])');
 const idRe=new RegExp('商品ID[:：]['+WS+']*([0-9]{16,22})');
 // 行容器是虚拟滚动表格的 div 行，不是 tr：这页 tr 里只有日历残留
 const baseline=new Set(p.baseline_keys||[]);
-const rows=[...document.querySelectorAll('div.pro-table-custom-body-row')]
- .filter(x=>srcRe.test(x.innerText||''))
- .filter(x=>idRe.test(x.innerText||''))
+let sourceRows=[...document.querySelectorAll('div.pro-table-custom-body-row')]
+ .filter(x=>srcRe.test(x.innerText||''));
+const total=(document.body.innerText||'').match(/共 *([0-9]+) *条/);
+// 实页虚拟列表会保留同一行的多个副本。仅在分页器证明只有一条且
+// 所有副本全文完全一致时折叠；多条真实记录或内容不一致仍拒绝。
+if(total&&Number(total[1])===1&&sourceRows.length>1&&
+ new Set(sourceRows.map(x=>(x.innerText||'').trim())).size===1)
+ sourceRows=sourceRows.slice(0,1);
+const rows=sourceRows
  .filter(x=>{
    const m=(x.innerText||'').match(idRe);
-   const key=String(p.source_product_id)+'@'+(m?m[1]:'');
+   const key=String(p.source_product_id)+'@'+(m?m[1]:'pending');
    return !baseline.has(key);           // 只认基线之后新增的行
  });
+// 无新增记录与结构变化分开；总数非零却没有源行仍失败关闭。
+if(rows.length===0){
+ if((total&&Number(total[1])===0)||sourceRows.length)
+  return {status:'ok',outcome:'not_observed',product_id:null};
+}
 if(rows.length!==1)return {status:'layout_changed',reason:'new_history_row',count:rows.length};
 const match=(rows[0].innerText||'').match(idRe);
-if(!match)return {status:'layout_changed',reason:'product_id_missing'};
+if(!match){
+ // 只读复制状态列，避免标题/错误说明里提到的状态词冒充真实状态。
+ const cells=rows[0].children;
+ const copyText=cells&&cells[4]?(cells[4].innerText||'').trim():'';
+ const outcome=copyText.startsWith('跳过复制')?'skipped'
+  :copyText.startsWith('复制失败')?'failed':'pending';
+ return {status:'ok',outcome:outcome,product_id:null,
+  row_key:p.source_product_id+'@pending',
+  row_text:(rows[0].innerText||'').trim(),copy_status:copyText};
+}
 // row_key 是稳定的行标识：源ID + 商品ID。
 // 基线比对靠它——只比行文本会因为页面文案变化而误判。
 const rowKey=p.source_product_id+'@'+match[1];
-return {status:'ok',product_id:match[1],row_key:rowKey,
+return {status:'ok',outcome:'copied',product_id:match[1],row_key:rowKey,
  row_text:(rows[0].innerText||'').trim().slice(0,400)};
 })()""".replace('__PAYLOAD__', _js({
     'source_product_id': str(source_product_id),

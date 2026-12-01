@@ -857,7 +857,12 @@ def _wait_for_fetch_result(pages, *, attempts=12, interval=4):
             last['reason'] = '轮询期间页面身份变化，停止并交人工核查'
             return last
         if last.get('success_count') is not None and last.get('skipped_count') is not None:
-            return last
+            if (
+                last.get('success_count') != '0'
+                or last.get('skipped_count') != '0'
+                or bool(last.get('all_skipped_notice'))
+            ):
+                return last
         time.sleep(interval)
     last['timed_out'] = True
     last['reason'] = '等待抓取结果超时，未取得完整计数'
@@ -976,10 +981,28 @@ def _readback_only(args, job, state, manifest):
         _require_shop_session(pages, page_name='复制历史页')
         pages.filter_history_by_source(source_product_id=manifest['source_product_id'])
         time.sleep(4)
-        history = pages.read_history_product_id(
-            source_product_id=manifest['source_product_id'],
-            baseline_keys=state.get('history_baseline') or [])
+        if state.get('history_baseline') is None:
+            raise DoudianError('dropship_copy_unverified', '缺少复制历史基线，不能确认本次结果。')
+        # 后台复制晚于抓取完成；只轮询读取，绝不重发复制。
+        for attempt in range(6):
+            history = pages.read_history_product_id(
+                source_product_id=manifest['source_product_id'],
+                baseline_keys=state['history_baseline'])
+            if history.get('product_id') or history.get('outcome') in ('skipped', 'failed'):
+                break
+            if attempt < 5:
+                time.sleep(2)
         result['history'] = history
+        if not history.get('product_id'):
+            outcome = history.get('outcome')
+            if outcome in ('skipped', 'failed'):
+                observation = record_copy_observation(job, outcome='failed', evidence=history)
+                result.update(stage=observation['stage'], copy_outcome=outcome,
+                              next='复制历史明确跳过或失败，未取得目标商品 ID；禁止自动重提。')
+            else:
+                result.update(copy_outcome=outcome or 'unknown',
+                              next='暂未读到目标商品 ID，保留未知状态；仅允许继续只读核查，禁止重提。')
+            return result
         # 必须传稳定键 history_row_key：基线里存的是 <源ID>@<商品ID>，
         # 拿整段行文本去比永远对不上，基线检查会被静默绕过。
         record_copy_observation(

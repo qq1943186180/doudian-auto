@@ -931,3 +931,99 @@ def test_opportunity_candidates_declare_the_identity_limit():
     result = DropshipPages(bridge).read_opportunity_candidates(limit=1)
     assert result['candidate_count'] == 1
     assert 'offer ID' in result['identity_note']
+
+
+def test_wait_for_fetch_result_skips_initial_zero_zero_until_done():
+    """第 1 轮出现 0/0（抓取中、无 all_skipped_notice）应继续等待，直到抓出 1/0。"""
+    from doudian_auto.dropship import _wait_for_fetch_result
+
+    class _SeqPages:
+        def __init__(self):
+            self.calls = 0
+
+        def read_fetch_result(self):
+            self.calls += 1
+            if self.calls == 1:
+                return {'status': 'ok', 'page_url': 'https://v2-dd.chengji-inc.com/move/move',
+                        'success_count': '0', 'skipped_count': '0', 'all_skipped_notice': False}
+            return {'status': 'ok', 'page_url': 'https://v2-dd.chengji-inc.com/move/move',
+                    'success_count': '1', 'skipped_count': '0', 'all_skipped_notice': False}
+
+    pages = _SeqPages()
+    res = _wait_for_fetch_result(pages, attempts=4, interval=0)
+    assert pages.calls == 2
+    assert res['success_count'] == '1'
+    assert res['skipped_count'] == '0'
+
+
+def test_wait_for_fetch_result_returns_immediately_on_all_skipped_notice():
+    """0/0 且明确出现「已全部被跳过或抓取失败」提示时立即结束，不空等。"""
+    from doudian_auto.dropship import _wait_for_fetch_result
+
+    class _SkippedPages:
+        def __init__(self):
+            self.calls = 0
+
+        def read_fetch_result(self):
+            self.calls += 1
+            return {'status': 'ok', 'page_url': 'https://v2-dd.chengji-inc.com/move/move',
+                    'success_count': '0', 'skipped_count': '0', 'all_skipped_notice': True}
+
+    pages = _SkippedPages()
+    res = _wait_for_fetch_result(pages, attempts=4, interval=0)
+    assert pages.calls == 1
+    assert res['all_skipped_notice'] is True
+
+
+@pytest.mark.parametrize('sequence,expected_stage', [
+    (['not_observed', 'pending', 'copied'], 'copied'),
+    (['skipped'], 'blocked'), (['failed'], 'blocked'),
+    (['not_observed'] * 6, 'unknown'), (['pending'] * 6, 'unknown'),
+])
+def test_verify_history_outcomes_never_replay_copy(tmp_path, monkeypatch, sequence, expected_stage):
+    from types import SimpleNamespace
+    import doudian_auto.dropship as ds
+    import doudian_auto.dropship_pages as dp
+    import doudian_auto.ego_bridge as eb
+
+    source, pid = '965251097615', '3853454064050373417'
+    job = _job(tmp_path)
+    state = {'stage': 'unknown', 'submission_status': 'unknown',
+             'source_product_id': source, 'history_baseline': [], 'copy_intent_at': 1}
+    write_json(job / 'state.json', state)
+
+    class Pages:
+        calls = 0
+
+        def __init__(self, bridge):
+            pass
+
+        def check_session(self):
+            return {'login_required': False}
+
+        def navigate_miaoshou(self, path):
+            pass
+
+        def filter_history_by_source(self, **kwargs):
+            pass
+
+        def read_history_product_id(self, **kwargs):
+            outcome = sequence[self.calls]
+            self.calls += 1
+            return {'status': 'ok', 'outcome': outcome,
+                    'product_id': pid if outcome == 'copied' else None,
+                    'row_key': source + '@' + (pid if outcome == 'copied' else 'pending'),
+                    'row_text': '源ID：' + source}
+
+    pages = Pages(None)
+    monkeypatch.setattr(dp, 'DropshipPages', lambda bridge: pages)
+    monkeypatch.setattr(eb, 'EgoBridge', lambda **kwargs: SimpleNamespace(require_ready=lambda: None))
+    monkeypatch.setattr(ds.time, 'sleep', lambda seconds: None)
+    out = ds._readback_only(SimpleNamespace(task_id='test', session='s'), job, state,
+                            {'source_product_id': source})
+    assert out['stage'] == expected_stage
+    assert read_json(job / 'state.json')['stage'] == expected_stage
+    assert pages.calls == len(sequence)
+    if expected_stage != 'copied':
+        with pytest.raises(DoudianError):
+            mark_copy_intent(job)
