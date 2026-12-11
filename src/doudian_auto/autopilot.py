@@ -427,11 +427,21 @@ def _handle_verify_result(
 ) -> dict[str, Any]:
     offer_id = pack['offer_id']
     verification = verify_res.get('verification') if isinstance(verify_res.get('verification'), dict) else {}
+    task_id = verify_res.get('task_id') or (state.get('items') or {}).get(offer_id, {}).get('dropship_task_id')
+    dropship_target_id = None
+    if task_id:
+        ds_state_path = Path(cfg.dropship_root) / str(task_id) / 'state.json'
+        if ds_state_path.is_file():
+            try:
+                dropship_target_id = read_json(ds_state_path).get('target_product_id')
+            except (OSError, ValueError):
+                pass
     target_id = (
         verify_res.get('target_product_id')
         or verify_res.get('product_id')
         or verification.get('product_id')
         or (state['items'].get(offer_id) or {}).get('target_product_id')
+        or dropship_target_id
     )
     stage = verify_res.get('stage')
     manual_attrs = verify_res.get('manual_attributes')
@@ -460,6 +470,18 @@ def _handle_verify_result(
             ),
         )
         return {'offer_id': offer_id, 'outcome': 'manual_attributes_required', 'item': entry}
+
+    if stage == 'verification_pending' and verification.get('blockers'):
+        entry = _record_item(
+            state,
+            offer_id,
+            job_id=pack.get('job_id'),
+            title=pack.get('title'),
+            target_product_id=target_id,
+            stage='blocked',
+            last_error=verification.get('reason') or 'verification_pending',
+        )
+        return {'offer_id': offer_id, 'outcome': 'blocked', 'item': entry}
 
     if stage == 'blocked':
         entry = _record_item(

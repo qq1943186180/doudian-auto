@@ -1055,3 +1055,28 @@ def test_wait_for_fetch_result_dismisses_move_notice():
     assert pages.dismissed is True
     assert pages.reads == 1
     assert res['success_count'] == '1'
+
+
+def test_check_price_formula_supports_custom_decimal_tail_and_enforces_floor():
+    from doudian_auto.dropship import _check_price_formula
+
+    expected = {'S-小型': '9.2', 'M-中型': '14.1', 'L-大型': '15.3'}
+    observed_88 = {'S-小型': '31.88', 'M-中型': '41.88', 'L-大型': '43.88'}
+    formula = {'multiplier': '2', 'addition': '7'}
+
+    # Strict without decimal_tail rejects the 0.40 spread.
+    strict = _check_price_formula(observed_88, expected, formula)
+    assert strict['ok'] is False
+
+    # With decimal_tail='88', tail rounding up to 0.99 is allowed while floor holds.
+    relaxed = _check_price_formula(observed_88, expected, formula, decimal_tail='88')
+    assert relaxed['ok'] is True
+    assert relaxed['decimal_tail'] == '88'
+
+    # Non-matching tail still fails even with decimal_tail='88'.
+    bad_tail = {'S-小型': '31.88', 'M-中型': '41.50', 'L-大型': '43.88'}
+    assert _check_price_formula(bad_tail, expected, formula, decimal_tail='88')['ok'] is False
+
+    # Below formula price still fails even when ending in .88.
+    below_floor = {'S-小型': '24.88', 'M-中型': '41.88', 'L-大型': '43.88'}
+    assert _check_price_formula(below_floor, expected, formula, decimal_tail='88')['ok'] is False

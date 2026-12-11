@@ -532,7 +532,7 @@ def _check_spec_identity(expected, observed):
     return result
 
 
-def _check_price_formula(observed, expected, price_input):
+def _check_price_formula(observed, expected, price_input, *, decimal_tail=None):
     """验证「售价 = 源价 × 倍数 + 加价 + 统一运费」。
 
     妙手会改写规格名（实测「生物酶除臭剂【2500ml】送喷壶」→「2500ml（生物酶除臭剂）」），
@@ -540,7 +540,9 @@ def _check_price_formula(observed, expected, price_input):
     最小的源价对应最小的售价。
 
     真正的证据不是「售价等于某个数」，而是**所有 SKU 的差额相同且非负**——
-    那个共同差额就是运费。两次真实铺货都得到 3.48，说明公式确实被执行了。
+    那个共同差额就是运费。两次真实铺货都得到 3.48，说明公式确实被执行了；
+    当搬家配置启用了自定义小数尾数（如 priceDecimalDiyValue="88"）且各 SKU 售价均以该尾数结尾时，
+    尾数取整会在各 SKU 间引入最多 0.99 元差额（仍严格要求每项售价 ≥ 公式价）。
     """
     if not expected or not observed:
         return {'ok': False, 'reason': '缺少预期或读回的 SKU 价格，无法核对公式'}
@@ -561,14 +563,24 @@ def _check_price_formula(observed, expected, price_input):
         deltas.append(price - base)
     if any(d < 0 for d in deltas):
         return {'ok': False, 'reason': '有 SKU 售价低于任务公式价'}
+    tail_digits = str(decimal_tail or '').strip()
+    max_spread = Decimal('0.01')
+    if tail_digits:
+        if not tail_digits.isdigit() or len(tail_digits) > 2:
+            return {'ok': False, 'reason': f'自定义小数尾数配置无效：{tail_digits}'}
+        suffix = '.' + tail_digits.ljust(2, '0')
+        if not all(format(pr, '.2f').endswith(suffix) for pr in prices):
+            return {'ok': False, 'reason': f'有 SKU 售价不符合配置小数尾数 {suffix}'}
+        max_spread = Decimal('0.99')
     spread = max(deltas) - min(deltas)
-    if spread > Decimal('0.01'):
+    if spread > max_spread:
         return {'ok': False,
                 'reason': f'各 SKU 的运费差额不一致（最大差 {spread}）'}
     return {
         'ok': True,
         'formula': f'{factor} × 源价 + {add}',
         'shipping_delta': format(deltas[0], '.2f'),
+        'decimal_tail': tail_digits or None,
         'pairs': [{'source_price': format(s, '.2f'),
                    'formula_price': format((s * factor + add).quantize(
                        Decimal('0.01'), rounding=ROUND_HALF_UP), '.2f'),
@@ -623,8 +635,17 @@ def verify_target_readback(job, *, product_id, sku_rows,
     expected = dict(state.get('expected_skus') or {})
     manifest_path = job / 'manifest.json'
     manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+    audit_path = job / 'configuration-audit.json'
+    decimal_tail = None
+    if audit_path.is_file():
+        try:
+            audit = read_json(audit_path)
+            if isinstance(audit, dict):
+                decimal_tail = (audit.get('after') or {}).get('priceDecimalDiyValue')
+        except (OSError, ValueError):
+            pass
     price_check = _check_price_formula(
-        observed, expected, manifest.get('price_input') or {})
+        observed, expected, manifest.get('price_input') or {}, decimal_tail=decimal_tail)
 
     verified_aspects = [
         '复制历史里出现本来源的新行，商品 ID 与官方页一致',
