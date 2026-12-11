@@ -231,9 +231,13 @@ def refresh_distribution_packs(cfg: AutopilotConfig) -> dict[str, Any]:
     if not script.is_file():
         return {'refreshed': False, 'reason': 'pipeline_business_ops_missing'}
     try:
+        child_env = dict(os.environ)
+        child_env.setdefault('TB_AUTO_IMAGE_CHANNEL', 'vertex')
+        child_env.setdefault('TB_AUTO_VERTEX_MODEL', 'gemini-nano-banana-3')
         proc = subprocess.run(
             [str(tb_py), str(script), 'distribute', '--all-published', '--targets', 'doudian', '--no-draft'],
             cwd=str(tb_dir),
+            env=child_env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -680,6 +684,17 @@ def run_tick(
                 state,
                 reason='doudian_auth_required',
                 detail=f"{sess.get('login_marker') or '登录失效'} ({sess.get('page_url') or ''})",
+            )
+        if (
+            sess.get('host') == 'fuwu.jinritemai.com'
+            or str(sess.get('path') or '').startswith('/authorize')
+            or (sess.get('channel') and sess.get('channel') != 'miaoshou')
+        ):
+            return _trip_breaker(
+                cfg,
+                state,
+                reason='miaoshou_oauth_required',
+                detail=f"妙手未完成服务市场授权跳转（{sess.get('page_url') or ''}），请在 E5 Ego 浏览器点击确认进入妙手后再复位",
             )
 
         outcomes: list[dict[str, Any]] = []

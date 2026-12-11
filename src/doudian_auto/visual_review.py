@@ -13,10 +13,9 @@ from .errors import DoudianError
 
 
 CHECKS = ('identity', 'color', 'quantity', 'printing', 'specification')
-# `web-gpt-ego` = tb-auto 里经 ego 浏览器打开 ChatGPT 网页「生图」项目出的图。
-# 用户明令商品图只走这条通道；它必须能留下与 builtin-imagegen 同等的来源记录，
-# 否则即使素材合格也会在 image_provenance_missing 被拒。
-GENERATORS = {'builtin-imagegen', 'existing-qualified', 'web-gpt-ego'}
+# `vertex-nano-banana-3` = Vertex AI Nano Banana 3 默认主生图通道（gemini-nano-banana-3）。
+# `web-gpt-ego` = 兼容保留：经 ego 浏览器打开 ChatGPT 网页「生图」项目出的图（历史或兜底）。
+GENERATORS = {'vertex-nano-banana-3', 'builtin-imagegen', 'existing-qualified', 'web-gpt-ego'}
 
 
 def file_hash(path):

@@ -1,6 +1,6 @@
 # 抖店本地上传
 
-🔴 **出图强制约定（用户 2026-11-14 重申，11-14 又纠正通道）**：所有商品图**一律用网页版 GPT/ChatGPT 生图，在「生图项目」`C:/Users/19431/tb-auto` 里做**，通道是 **ego-browser 直接**（`browser_command` → `ego_backend.command_ego`，在 ego 里打开 chatgpt.com）；**2026-11-04 起 Kimi WebBridge 回退已整体删除，10086 不用了**；零 API 成本；**禁止在本项目里调内置 ImageGen**。出好的图再拷回本项目素材目录。详见用户级 `MEMORY.md`。
+🔴 **出图强制约定（2026-12-12 切换 Banana 3）**：抖店新品及单品改版出图**一律使用 Vertex AI Nano Banana 3（`gemini-nano-banana-3`，`TB_AUTO_IMAGE_CHANNEL=vertex`，`visual_review` provenance 为 `vertex-nano-banana-3`）**，通过 `tb-auto` 分发包或 `scripts/banana3_image_gen.py` 生成；`web-gpt-ego`（ChatGPT 网页）仅作历史记录/兜底保留，**禁止调内置 ImageGen / Kimi WebBridge**。出图成本归入 GCP `$300` 赠金（硬上限 `$280/月`）。详见用户级 `MEMORY.md`。
 
 ## 当前现场
 

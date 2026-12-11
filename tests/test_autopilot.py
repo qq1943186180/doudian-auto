@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from PIL import Image
 
-from doudian_auto import autopilot
+from doudian_auto import autopilot, visual_review
 from doudian_auto.errors import DoudianError
 
 
@@ -264,3 +264,41 @@ def test_stage_media_assets_names_match_prepare(tmp_path):
         'detail_1.jpg', 'detail_2.jpg', 'detail_3.jpg',
         'main_01.jpg', 'main_02.jpg', 'main_03.jpg', 'main_04.jpg', 'main_05.jpg',
     ]
+
+
+def test_miaoshou_oauth_redirect_trips_breaker_and_alerts_once(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    _make_pack(packs, '8001')
+    notifier = tmp_path / 'notify.py'
+    log_file = tmp_path / 'alerts.log'
+    notifier.write_text(
+        'import sys, pathlib\n'
+        f'pathlib.Path({repr(str(log_file))}).open("a", encoding="utf-8").write(sys.stdin.read() + "\\n---\\n")\n',
+        encoding='utf-8',
+    )
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+        feishu_notifier=notifier,
+    )
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {
+            'status': 'ok',
+            'page_url': 'https://fuwu.jinritemai.com/authorize?service_id=234&from=isv.authorize',
+            'host': 'fuwu.jinritemai.com',
+            'path': '/authorize',
+            'login_required': False,
+            'channel': 'other',
+        },
+    )
+    assert res['exit_code'] == autopilot.EXIT_CIRCUIT_BREAKER
+    assert res['circuit_breaker']['reason'] == 'miaoshou_oauth_required'
+    assert log_file.is_file()
+
+
+def test_vertex_nano_banana_3_is_accepted_generator():
+    assert 'vertex-nano-banana-3' in visual_review.GENERATORS
