@@ -452,3 +452,46 @@ def test_copied_state_persisted_before_media_failure_and_resumed_cleanly(tmp_pat
     assert saved2['items']['9201']['stage'] == 'warehouse_verified'
     assert saved2['daily_quotas']['copied'] == 1
     assert saved2['daily_quotas']['warehouse_verified'] == 1
+
+
+def test_second_pass_copy_confirmed_product_id_is_recognized(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    _make_pack(packs, '9301')
+    state_dir.mkdir(parents=True)
+    (state_dir / 'state.json').write_text(
+        json.dumps({
+            'items': {
+                '9301': {
+                    'source_offer_id': '9301',
+                    'job_id': 'ali-9301',
+                    'dropship_task_id': 'dropship-9301-0123456789abcdef',
+                    'stage': 'unknown',
+                }
+            }
+        }),
+        encoding='utf-8',
+    )
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        dropship_root=tmp_path / 'dropship',
+        jobs_root=tmp_path / 'jobs',
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+    )
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {'login_required': False, 'channel': 'miaoshou'},
+        session_cleanup=lambda _s: None,
+        run_task_fn=lambda args: {
+            'task_id': args.task_id,
+            'stage': 'copy_confirmed',
+            'verification': {'stage': 'copy_confirmed', 'product_id': '3859069605016371293'},
+        },
+        media_publisher=lambda **kw: {'verified': True, 'job_dir': str(tmp_path / kw['product_id'])},
+    )
+    assert res['exit_code'] == autopilot.EXIT_OK
+    saved = autopilot.load_state(state_dir)
+    assert saved['items']['9301']['stage'] == 'warehouse_verified'
+    assert saved['items']['9301']['target_product_id'] == '3859069605016371293'

@@ -426,7 +426,13 @@ def _handle_verify_result(
     media_publisher: Callable[..., dict[str, Any]],
 ) -> dict[str, Any]:
     offer_id = pack['offer_id']
-    target_id = verify_res.get('target_product_id') or (state['items'].get(offer_id) or {}).get('target_product_id')
+    verification = verify_res.get('verification') if isinstance(verify_res.get('verification'), dict) else {}
+    target_id = (
+        verify_res.get('target_product_id')
+        or verify_res.get('product_id')
+        or verification.get('product_id')
+        or (state['items'].get(offer_id) or {}).get('target_product_id')
+    )
     stage = verify_res.get('stage')
     manual_attrs = verify_res.get('manual_attributes')
 
