@@ -155,18 +155,28 @@
     let urls = standardSlots.filter(decoded).map(e => canonical(e.currentSrc || e.src));
     let panelError = null;
     if (!standardSlots.length) {
+      const deleteIcons = all('i.styles_iconDelete__y_88a', detail).filter(e => visible(e.parentElement)).length;
       const panel = livePanel();
-      panelError = panel.error;
-      if (panelError) {
-        // No trusted live source: report nothing rather than fall back to the stale canvas.
-        source = 'unavailable';
+      if (panel.error === 'live_panel_missing' && declared === 0 && cards === 0 && deleteIcons === 0) {
+        // Douyin's current editor can drop _previewPanel__ on standard listings; a
+        // three-zero standard area (0/50 declared, 0 cards, 0 delete icons) is genuinely empty.
+        source = 'standard';
         slots = 0;
         urls = [];
+        panelError = null;
       } else {
-        source = 'live_panel';
-        const listSlots = panel.list ? all('img', panel.list).filter(material) : [];
-        slots = listSlots.length;
-        urls = listSlots.filter(decoded).map(e => canonical(e.currentSrc || e.src));
+        panelError = panel.error;
+        if (panelError) {
+          // No trusted live source: report nothing rather than fall back to the stale canvas.
+          source = 'unavailable';
+          slots = 0;
+          urls = [];
+        } else {
+          source = 'live_panel';
+          const listSlots = panel.list ? all('img', panel.list).filter(material) : [];
+          slots = listSlots.length;
+          urls = listSlots.filter(decoded).map(e => canonical(e.currentSrc || e.src));
+        }
       }
     }
     const count = urls.length;

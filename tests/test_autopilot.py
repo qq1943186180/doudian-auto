@@ -396,3 +396,59 @@ def test_task_conflict_marks_blocked_and_advances_to_next_pack(tmp_path):
     saved = autopilot.load_state(tmp_path / 'state')
     assert saved['items']['9101']['stage'] == 'blocked'
     assert saved['items']['9102']['stage'] == 'warehouse_verified'
+
+
+def test_copied_state_persisted_before_media_failure_and_resumed_cleanly(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    _make_pack(packs, '9201')
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        dropship_root=tmp_path / 'dropship',
+        jobs_root=tmp_path / 'jobs',
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+    )
+
+    def fake_prepare(**_kw):
+        return {'task_id': 'dropship-9201-0123456789abcdef', 'stage': 'prepared', 'category_precheck': {'risk': 'low'}}
+
+    def fake_run_task(args):
+        if getattr(args, 'readback_only', False):
+            return {'task_id': args.task_id, 'stage': 'copied', 'target_product_id': '3859000000000000001'}
+        return {'task_id': args.task_id, 'stage': 'unknown'}
+
+    def fail_media_once(**_kw):
+        raise DoudianError('delete_incomplete', '详情图仍有残留')
+
+    res1 = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {'login_required': False, 'channel': 'miaoshou'},
+        session_cleanup=lambda _s: None,
+        sleep_fn=lambda _sec: None,
+        prepare_fn=fake_prepare,
+        run_task_fn=fake_run_task,
+        media_publisher=fail_media_once,
+    )
+    assert res1['exit_code'] == autopilot.EXIT_RETRYABLE
+    saved1 = autopilot.load_state(state_dir)
+    assert saved1['items']['9201']['stage'] == 'copied'
+    assert saved1['items']['9201']['target_product_id'] == '3859000000000000001'
+    assert saved1['daily_quotas']['copied'] == 1
+
+    res2 = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {'login_required': False, 'channel': 'miaoshou'},
+        session_cleanup=lambda _s: None,
+        sleep_fn=lambda _sec: None,
+        prepare_fn=lambda **_kw: (_ for _ in ()).throw(AssertionError('must not re-prepare copied item')),
+        run_task_fn=fake_run_task,
+        media_publisher=lambda **kw: {'verified': True, 'job_dir': str(tmp_path / kw['product_id'])},
+    )
+    assert res2['exit_code'] == autopilot.EXIT_OK
+    saved2 = autopilot.load_state(state_dir)
+    assert saved2['items']['9201']['stage'] == 'warehouse_verified'
+    assert saved2['daily_quotas']['copied'] == 1
+    assert saved2['daily_quotas']['warehouse_verified'] == 1

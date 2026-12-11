@@ -476,7 +476,19 @@ def _handle_verify_result(
         )
         return {'offer_id': offer_id, 'outcome': 'unknown', 'item': entry}
 
-    state['daily_quotas']['copied'] = int(state['daily_quotas'].get('copied', 0)) + 1
+    prev_stage = (state.get('items') or {}).get(offer_id, {}).get('stage')
+    if prev_stage not in ('copied', 'warehouse_verified'):
+        state['daily_quotas']['copied'] = int(state['daily_quotas'].get('copied', 0)) + 1
+    _record_item(
+        state,
+        offer_id,
+        job_id=pack.get('job_id'),
+        title=pack.get('title'),
+        target_product_id=target_id,
+        stage='copied',
+        last_error='',
+    )
+    save_state(cfg.state_dir, state)
     if not cfg.apply_media:
         entry = _record_item(
             state,
@@ -678,7 +690,7 @@ def run_tick(
         unknown_entries = [
             (offer_id, item)
             for offer_id, item in (state.get('items') or {}).items()
-            if item.get('stage') == 'unknown' and item.get('dropship_task_id')
+            if item.get('stage') in ('unknown', 'copied') and item.get('dropship_task_id')
         ]
 
         if not unknown_entries and not eligible:
@@ -751,7 +763,7 @@ def run_tick(
                 if remaining_slots <= 0:
                     break
                 offer_id = pack['offer_id']
-                if (state.get('items') or {}).get(offer_id, {}).get('stage') == 'unknown':
+                if (state.get('items') or {}).get(offer_id, {}).get('stage') in ('unknown', 'copied'):
                     continue
                 try:
                     prep = prepare_fn(

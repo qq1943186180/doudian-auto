@@ -241,6 +241,14 @@ test('a genuine empty detail reports empty and stays distinguishable from pendin
   assert.equal(snapshot.canvas_count,2);
   page.window.close();
 });
+test('a cleared standard area (0/50, 0 cards) reports empty even when live panel is absent',()=>{
+  const {page,call} = realistic({declared:'商详图片（0/50）',cards:0,panel:false});
+  const snapshot = call('snapshot');
+  assert.equal(snapshot.detail_status,'empty');
+  assert.equal(snapshot.detail_source,'standard');
+  assert.equal(snapshot.details.length,0);
+  page.window.close();
+});
 test('conflicting counts report ambiguous rather than silently trusting one source',()=>{
   const {page,call} = realistic({declared:'商详图片（5/50）'});
   const snapshot = call('snapshot');
