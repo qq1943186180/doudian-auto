@@ -302,3 +302,44 @@ def test_miaoshou_oauth_redirect_trips_breaker_and_alerts_once(tmp_path):
 
 def test_vertex_nano_banana_3_is_accepted_generator():
     assert 'vertex-nano-banana-3' in visual_review.GENERATORS
+
+
+def test_session_cleanup_runs_after_task_steps_not_before(tmp_path):
+    packs = tmp_path / 'packs'
+    _make_pack(packs, '9001')
+    events = []
+    cfg = autopilot.AutopilotConfig(
+        state_dir=tmp_path / 'state',
+        dropship_root=tmp_path / 'dropship',
+        jobs_root=tmp_path / 'jobs',
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+        apply_media=False,
+    )
+
+    def fake_probe(_s):
+        events.append('probe')
+        return {'login_required': False, 'channel': 'miaoshou'}
+
+    def fake_prepare(**_kw):
+        return {'task_id': 'dropship-9001-0123456789abcdef', 'stage': 'prepared', 'category_precheck': {'risk': 'low'}}
+
+    def fake_run_task(args):
+        events.append('verify' if getattr(args, 'readback_only', False) else 'apply')
+        if getattr(args, 'readback_only', False):
+            return {'task_id': args.task_id, 'stage': 'copied', 'target_product_id': '3857777777777777777'}
+        return {'task_id': args.task_id, 'stage': 'unknown'}
+
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=fake_probe,
+        session_cleanup=lambda _s: events.append('cleanup'),
+        sleep_fn=lambda _sec: None,
+        prepare_fn=fake_prepare,
+        run_task_fn=fake_run_task,
+    )
+    assert res['exit_code'] == autopilot.EXIT_OK
+    assert events[0] == 'probe'
+    assert events[-1] == 'cleanup'
+    assert events.index('verify') < events.index('cleanup')

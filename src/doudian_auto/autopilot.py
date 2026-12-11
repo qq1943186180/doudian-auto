@@ -337,6 +337,7 @@ def _close_owned_tabs(bridge: EgoBridge) -> None:
 
 
 def _default_session_probe(session: str) -> dict[str, Any]:
+    """Open Miaoshou in `session` and keep the tab active for downstream steps."""
     bridge = EgoBridge(session=session)
     try:
         bridge.require_ready()
@@ -344,8 +345,13 @@ def _default_session_probe(session: str) -> dict[str, Any]:
         pages.navigate_miaoshou(OPPORTUNITY_PATH)
         time.sleep(10)
         return pages.check_session()
-    finally:
+    except Exception:
         _close_owned_tabs(bridge)
+        raise
+
+
+def _default_session_cleanup(session: str) -> None:
+    _close_owned_tabs(EgoBridge(session=session))
 
 
 def _default_media_publisher(
@@ -600,6 +606,7 @@ def run_tick(
     *,
     busy_checker: Callable[[], bool] | None = None,
     session_probe: Callable[[str], dict[str, Any]] | None = None,
+    session_cleanup: Callable[[str], None] | None = None,
     media_publisher: Callable[..., dict[str, Any]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     prepare_fn: Callable[..., dict[str, Any]] = dropship.prepare_task,
@@ -608,6 +615,9 @@ def run_tick(
     """Execute one fail-closed Douyin Shop listing tick."""
     check_busy = busy_checker or is_tb_auto_busy
     probe_session = session_probe or _default_session_probe
+    cleanup_session = session_cleanup if session_cleanup is not None else (
+        _default_session_cleanup if session_probe is None else None
+    )
     publish_media = media_publisher or _default_media_publisher
 
     if cfg.dry_run:
@@ -666,39 +676,39 @@ def run_tick(
                 'refresh': refresh_info,
             }
 
+        outcomes: list[dict[str, Any]] = []
         try:
-            sess = probe_session(cfg.session)
-        except DoudianError as exc:
-            if exc.code in BREAKER_ERROR_CODES or exc.waiting:
+            try:
+                sess = probe_session(cfg.session)
+            except DoudianError as exc:
+                if exc.code in BREAKER_ERROR_CODES or exc.waiting:
+                    return _trip_breaker(
+                        cfg,
+                        state,
+                        reason=exc.code,
+                        detail=str(exc),
+                    )
+                raise
+
+            if sess.get('login_required'):
                 return _trip_breaker(
                     cfg,
                     state,
-                    reason=exc.code,
-                    detail=str(exc),
+                    reason='doudian_auth_required',
+                    detail=f"{sess.get('login_marker') or '登录失效'} ({sess.get('page_url') or ''})",
                 )
-            raise
+            if (
+                sess.get('host') == 'fuwu.jinritemai.com'
+                or str(sess.get('path') or '').startswith('/authorize')
+                or (sess.get('channel') and sess.get('channel') != 'miaoshou')
+            ):
+                return _trip_breaker(
+                    cfg,
+                    state,
+                    reason='miaoshou_oauth_required',
+                    detail=f"妙手未完成服务市场授权跳转（{sess.get('page_url') or ''}），请在 E5 Ego 浏览器点击确认进入妙手后再复位",
+                )
 
-        if sess.get('login_required'):
-            return _trip_breaker(
-                cfg,
-                state,
-                reason='doudian_auth_required',
-                detail=f"{sess.get('login_marker') or '登录失效'} ({sess.get('page_url') or ''})",
-            )
-        if (
-            sess.get('host') == 'fuwu.jinritemai.com'
-            or str(sess.get('path') or '').startswith('/authorize')
-            or (sess.get('channel') and sess.get('channel') != 'miaoshou')
-        ):
-            return _trip_breaker(
-                cfg,
-                state,
-                reason='miaoshou_oauth_required',
-                detail=f"妙手未完成服务市场授权跳转（{sess.get('page_url') or ''}），请在 E5 Ego 浏览器点击确认进入妙手后再复位",
-            )
-
-        outcomes: list[dict[str, Any]] = []
-        try:
             # 1) Never re-apply unknown tasks: verify read-only first.
             for offer_id, item in unknown_entries[: cfg.max_per_tick]:
                 task_id = item['dropship_task_id']
@@ -822,6 +832,9 @@ def run_tick(
                 'error': str(exc),
                 'outcomes': outcomes,
             }
+        finally:
+            if cleanup_session is not None:
+                cleanup_session(cfg.session)
 
 
 def _trip_breaker(
