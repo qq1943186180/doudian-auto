@@ -1,0 +1,266 @@
+import json
+from pathlib import Path
+from PIL import Image
+
+from doudian_auto import autopilot
+from doudian_auto.errors import DoudianError
+
+
+def _make_pack(packs_dir: Path, offer_id: str, *, title: str = '宠物四季保暖毛绒猫窝防滑可拆洗舒适睡垫', price: float = 18.5, mains_count: int = 5, details_count: int = 2) -> Path:
+    dy_dir = packs_dir / f'ali-{offer_id}' / 'doudian'
+    assets = dy_dir / 'assets'
+    assets.mkdir(parents=True, exist_ok=True)
+    mains = []
+    for i in range(1, mains_count + 1):
+        p = assets / f'main_{i}.jpg'
+        Image.new('RGB', (800, 800), color=(i * 20, 100, 150)).save(p, format='JPEG')
+        mains.append(str(p))
+    details = []
+    for i in range(1, details_count + 1):
+        p = assets / f'detail_{i}.jpg'
+        Image.new('RGB', (750, 900), color=(50, i * 30, 120)).save(p, format='JPEG')
+        details.append(str(p))
+    manifest = {
+        'product_id': f'NEW-{offer_id}',
+        'shop': '销霁百货',
+        'title': title,
+        'mains': mains,
+        'details': details,
+        'pricing_breakdown': {'purchase_price_cny': price},
+        'source_job_id': f'ali-{offer_id}',
+        'source_offer_id': offer_id,
+    }
+    (dy_dir / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+    return dy_dir / 'manifest.json'
+
+
+def test_discover_eligible_packs_filters_invalid_and_terminal(tmp_path):
+    packs = tmp_path / 'packs'
+    _make_pack(packs, '1001')
+    _make_pack(packs, '1002', mains_count=4)
+    _make_pack(packs, '1003', details_count=0)
+    _make_pack(packs, '1004')
+    _make_pack(packs, '1005')
+
+    state = {
+        'items': {
+            '1004': {'stage': 'warehouse_verified'},
+            '1005': {'stage': 'manual_attributes_required'},
+        }
+    }
+    eligible = autopilot.discover_eligible_packs(packs, state)
+    assert [p['offer_id'] for p in eligible] == ['1001']
+
+
+def test_dry_run_makes_no_writes_and_skips_browser(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    _make_pack(packs, '2001')
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        dropship_root=tmp_path / 'dropship',
+        jobs_root=tmp_path / 'jobs',
+        distribution_packs_dir=packs,
+        dry_run=True,
+        skip_refresh_packs=True,
+    )
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: (_ for _ in ()).throw(AssertionError('browser must not be called')),
+    )
+    assert res['dry_run'] is True
+    assert res['eligible_pack_count'] == 1
+    assert res['eligible_offer_ids'] == ['2001']
+    assert not (state_dir / 'state.json').exists()
+
+
+def test_tb_auto_busy_yields_immediately(tmp_path):
+    packs = tmp_path / 'packs'
+    _make_pack(packs, '3001')
+    cfg = autopilot.AutopilotConfig(
+        state_dir=tmp_path / 'state',
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+    )
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: True,
+        session_probe=lambda _s: (_ for _ in ()).throw(AssertionError('must not probe browser when busy')),
+    )
+    assert res['exit_code'] == autopilot.EXIT_LOCK_BUSY
+    assert res['reason'] == 'tb_auto_busy'
+
+
+def test_breaker_blocks_until_reset_and_login_required_alerts_once(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    _make_pack(packs, '4001')
+    notifier = tmp_path / 'notify.py'
+    log_file = tmp_path / 'alerts.log'
+    notifier.write_text(
+        'import sys, pathlib\n'
+        f'pathlib.Path({repr(str(log_file))}).open("a", encoding="utf-8").write(sys.stdin.read() + "\\n---\\n")\n',
+        encoding='utf-8',
+    )
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+        feishu_notifier=notifier,
+    )
+
+    res1 = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {'login_required': True, 'login_marker': '扫码登录', 'page_url': 'https://fxg.jinritemai.com/login/common'},
+    )
+    assert res1['exit_code'] == autopilot.EXIT_CIRCUIT_BREAKER
+    assert res1['circuit_breaker']['reason'] == 'doudian_auth_required'
+    assert log_file.is_file()
+
+    # Subsequent tick hits tripped breaker without calling session_probe or sending a second alert.
+    before_len = len(log_file.read_text(encoding='utf-8'))
+    res2 = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: (_ for _ in ()).throw(AssertionError('must stay tripped')),
+    )
+    assert res2['exit_code'] == autopilot.EXIT_CIRCUIT_BREAKER
+    assert len(log_file.read_text(encoding='utf-8')) == before_len
+
+    reset = autopilot.reset_breaker(cfg, 'user_scanned_qr')
+    assert reset['circuit_breaker']['tripped'] is False
+
+
+def test_unknown_item_only_verifies_never_reapplies(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    _make_pack(packs, '5001')
+    state_dir.mkdir(parents=True)
+    (state_dir / 'state.json').write_text(
+        json.dumps({
+            'items': {
+                '5001': {
+                    'source_offer_id': '5001',
+                    'job_id': 'ali-5001',
+                    'dropship_task_id': 'dropship-5001-0123456789abcdef',
+                    'stage': 'unknown',
+                    'title': '宠物四季保暖毛绒猫窝防滑可拆洗舒适睡垫',
+                }
+            }
+        }),
+        encoding='utf-8',
+    )
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        dropship_root=tmp_path / 'dropship',
+        jobs_root=tmp_path / 'jobs',
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+    )
+    calls = []
+
+    def fake_run_task(args):
+        calls.append(('verify' if getattr(args, 'readback_only', False) else 'apply', args.task_id))
+        return {
+            'task_id': args.task_id,
+            'stage': 'copied',
+            'target_product_id': '3857999999999999999',
+        }
+
+    pub_calls = []
+
+    def fake_publish(**kwargs):
+        pub_calls.append(kwargs['product_id'])
+        return {'verified': True, 'job_dir': str(tmp_path / 'jobs' / 'done')}
+
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {'login_required': False},
+        run_task_fn=fake_run_task,
+        media_publisher=fake_publish,
+    )
+    assert res['exit_code'] == autopilot.EXIT_OK
+    assert calls == [('verify', 'dropship-5001-0123456789abcdef')]
+    assert pub_calls == ['3857999999999999999']
+    saved = autopilot.load_state(state_dir)
+    assert saved['items']['5001']['stage'] == 'warehouse_verified'
+    assert saved['daily_quotas']['warehouse_verified'] == 1
+
+
+def test_full_flow_and_validation_park_do_not_fabricate(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    _make_pack(packs, '6001')
+    _make_pack(packs, '6002')
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        dropship_root=tmp_path / 'dropship',
+        jobs_root=tmp_path / 'jobs',
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+        max_per_tick=2,
+    )
+
+    stages = {}
+
+    def fake_prepare(**kwargs):
+        oid = kwargs['source_product_id']
+        tid = f'dropship-{oid}-0123456789abcdef'
+        if oid == '6001':
+            return {
+                'task_id': tid,
+                'stage': 'prepared',
+                'category_precheck': {'risk': 'high', 'allow_risk': False},
+            }
+        stages[tid] = 'prepared'
+        return {
+            'task_id': tid,
+            'stage': 'prepared',
+            'category_precheck': {'risk': 'low', 'allow_risk': True},
+        }
+
+    def fake_run_task(args):
+        tid = args.task_id
+        if getattr(args, 'readback_only', False):
+            return {'task_id': tid, 'stage': 'copied', 'target_product_id': '3857888888888888888'}
+        cur = stages[tid]
+        if cur == 'prepared':
+            stages[tid] = 'settings_verified'
+            return {'task_id': tid, 'stage': 'settings_verified'}
+        if cur == 'settings_verified':
+            stages[tid] = 'unknown'
+            return {'task_id': tid, 'stage': 'unknown'}
+        raise AssertionError(f'unexpected stage {cur}')
+
+    def fail_validation(**_kwargs):
+        raise DoudianError('platform_validation', '缺少必填属性：生产企业名称')
+
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {'login_required': False},
+        sleep_fn=lambda _sec: None,
+        prepare_fn=fake_prepare,
+        run_task_fn=fake_run_task,
+        media_publisher=fail_validation,
+    )
+    assert res['exit_code'] == autopilot.EXIT_OK
+    saved = autopilot.load_state(state_dir)
+    assert saved['items']['6001']['stage'] == 'blocked_high_risk'
+    assert saved['items']['6002']['stage'] == 'manual_attributes_required'
+    assert 'platform_validation' in saved['items']['6002']['last_error']
+
+
+def test_stage_media_assets_names_match_prepare(tmp_path):
+    packs = tmp_path / 'packs'
+    manifest_path = _make_pack(packs, '7001', mains_count=5, details_count=3)
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    staging = autopilot._stage_media_assets(tmp_path / 'staging', manifest['mains'], manifest['details'])
+    names = sorted(p.name for p in staging.iterdir())
+    assert names == [
+        'detail_1.jpg', 'detail_2.jpg', 'detail_3.jpg',
+        'main_01.jpg', 'main_02.jpg', 'main_03.jpg', 'main_04.jpg', 'main_05.jpg',
+    ]

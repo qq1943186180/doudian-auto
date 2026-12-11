@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -17,6 +18,28 @@ from .jobs import DATA_ROOT, TransportLock
 # so re-pointing state.json and retrying once cannot replay a page action.
 SPACE_NOT_FOUND = 'task space not found'
 SPACE_ALIGN_FAILED = 'ego_space_align_failed'
+
+
+def _find_ego_executable():
+    """Locate ego-browser binary via EGO_BROWSER_BIN, PATH, or Windows install dir."""
+    configured = os.environ.get('EGO_BROWSER_BIN', '').strip()
+    if configured and Path(configured).is_file():
+        return configured
+    for candidate in ('ego-browser.cmd', 'ego-browser', 'ego-browser.exe'):
+        hit = shutil.which(candidate)
+        if hit:
+            return hit
+    if os.name == 'nt':
+        roots = [
+            Path(r'C:\Program Files\Citro Labs\ego lite\Application'),
+            Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'Citro Labs' / 'ego lite' / 'Application',
+        ]
+        for base in roots:
+            if base.is_dir():
+                for match in sorted(base.glob('*/ego-browser.exe'), reverse=True):
+                    if match.is_file():
+                        return str(match)
+    return None
 
 
 class EgoBridge(Bridge):
@@ -88,7 +111,7 @@ class EgoBridge(Bridge):
             return self._execute(action, args)
 
     def _execute(self, action, args=None):
-        executable = shutil.which('ego-browser.cmd') or shutil.which('ego-browser')
+        executable = _find_ego_executable()
         if not executable:
             raise WaitingHuman('ego_not_installed', '未找到Ego原生浏览器工具。')
         root = self.session_dir
@@ -156,7 +179,7 @@ class EgoBridge(Bridge):
         missing space keeps the runtime's own lazy-creation rule (taskSpace(name))
         instead of inventing a second container mechanism.
         """
-        executable = shutil.which('ego-browser.cmd') or shutil.which('ego-browser')
+        executable = _find_ego_executable()
         if not executable:
             raise WaitingHuman('ego_not_installed', '未找到Ego原生浏览器工具。')
         root = self.session_dir

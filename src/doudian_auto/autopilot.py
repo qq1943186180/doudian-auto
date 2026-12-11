@@ -1,0 +1,845 @@
+"""Unattended Douyin Shop ("抖店") listing autopilot reusing tb-auto packs.
+
+Flow (fail-closed, one item per tick by default):
+1. Acquire exclusive autopilot.lock and yield immediately if tb-auto holds its
+   Windows single-instance mutex (Local\\TbAutoSingleInstance).
+2. If circuit_breaker is tripped, exit EXIT_CIRCUIT_BREAKER without opening a browser.
+3. Optionally refresh doudian distribution packs via tb-auto pipeline_business_ops.py,
+   then discover eligible ali-*/doudian/manifest.json packs.
+4. Check Douyin / Miaoshou browser session read-only before mutating anything.
+   On login_required / risk_control / ego_not_connected, trip breaker + alert Feishu.
+5. For any existing `unknown` dropship task, run read-only `dropship verify` ONLY
+   (never re-apply a copy whose outcome is unknown).
+6. For the next eligible pack, run Miaoshou `dropship` (prepare -> settings_verified ->
+   copy intent -> verify), park on missing required category attributes, or replace
+   title + 5 mains + details via official `Workflow` (`upload` -> `submit` -> `verify`)
+   keeping `shelf_mode` = `放入仓库`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable
+
+from . import dropship
+from .dropship_pages import DropshipPages, OPPORTUNITY_PATH
+from .ego_bridge import EgoBridge
+from .errors import DoudianError
+from .jobs import DATA_ROOT, Lock, read_json, write_json, prepare as prepare_media_job
+from .title import MAX_UNITS, title_units, validate_title
+from .workflow import Workflow
+from .editor import Editor
+
+EXIT_OK = 0
+EXIT_LOCK_BUSY = 10
+EXIT_RETRYABLE = 20
+EXIT_ALL_BLOCKED = 25
+EXIT_CIRCUIT_BREAKER = 30
+EXIT_CONFIG_ERROR = 40
+
+TERMINAL_OR_HOLD_STAGES = frozenset({
+    'warehouse_verified',
+    'blocked',
+    'blocked_high_risk',
+    'manual_attributes_required',
+})
+
+BREAKER_ERROR_CODES = frozenset({
+    'dropship_login_required',
+    'ego_not_installed',
+    'ego_not_connected',
+    'ego_control_required',
+    'ego_operation_unsettled',
+    'ego_session_finished',
+    'verification_required',
+    'shop_not_confirmed',
+    'browser_not_connected',
+    'browser_action_needed',
+})
+
+DEFAULT_FEISHU_NOTIFIER = Path(r'C:\ProgramData\e5-guardian\notify_feishu.py')
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def _today_str() -> str:
+    return datetime.now().strftime('%Y-%m-%d')
+
+
+def is_tb_auto_busy() -> bool:
+    """Return True if another process on Windows holds tb-auto's single-instance mutex."""
+    if os.name != 'nt':
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.OpenMutexW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    SYNCHRONIZE = 0x00100000
+    handle = kernel.OpenMutexW(SYNCHRONIZE, False, r'Local\TbAutoSingleInstance')
+    if handle:
+        kernel.CloseHandle(handle)
+        return True
+    return False
+
+
+def _default_tb_auto_dir() -> Path | None:
+    env_dir = os.environ.get('TB_AUTO_DIR', '').strip()
+    candidates = [Path(env_dir)] if env_dir else []
+    candidates.extend([
+        Path.home() / 'tb-auto',
+        Path(r'C:\Users\Administrator\tb-auto'),
+    ])
+    for cand in candidates:
+        if (cand / 'scripts' / 'pipeline_business_ops.py').is_file():
+            return cand
+    return None
+
+
+@dataclass
+class AutopilotConfig:
+    shop: str = '销霁百货'
+    session: str = 'e5-doudian-autopilot'
+    state_dir: Path = DATA_ROOT / 'autopilot'
+    dropship_root: Path = DATA_ROOT / 'dropship'
+    jobs_root: Path = DATA_ROOT / 'jobs'
+    tb_auto_dir: Path | None = None
+    distribution_packs_dir: Path = Path.home() / '.tb-auto' / 'distribution-packs'
+    max_daily: int = 10
+    max_per_tick: int = 1
+    multiplier: str = '2.0'
+    addition: str = '7.0'
+    apply_media: bool = True
+    dry_run: bool = False
+    skip_refresh_packs: bool = False
+    feishu_notifier: Path | None = None
+
+    def resolved_tb_auto_dir(self) -> Path | None:
+        return self.tb_auto_dir if self.tb_auto_dir is not None else _default_tb_auto_dir()
+
+    def resolved_notifier(self) -> Path | None:
+        if self.feishu_notifier is not None:
+            return self.feishu_notifier
+        return DEFAULT_FEISHU_NOTIFIER if DEFAULT_FEISHU_NOTIFIER.is_file() else None
+
+
+def _default_state() -> dict[str, Any]:
+    return {
+        'schema_version': 1,
+        'circuit_breaker': {
+            'tripped': False,
+            'reason': '',
+            'detail': '',
+            'tripped_at': '',
+        },
+        'daily_quotas': {
+            'day': _today_str(),
+            'copied': 0,
+            'warehouse_verified': 0,
+            'media_updated': 0,
+        },
+        'items': {},
+        'last_run_at': '',
+        'last_run_status': '',
+        'last_alert_key': '',
+    }
+
+
+def load_state(state_dir: Path) -> dict[str, Any]:
+    path = Path(state_dir) / 'state.json'
+    if not path.is_file():
+        state = _default_state()
+    else:
+        data = read_json(path)
+        state = _default_state()
+        if isinstance(data, dict):
+            state.update(data)
+    today = _today_str()
+    quotas = state.get('daily_quotas') or {}
+    if quotas.get('day') != today:
+        state['daily_quotas'] = {
+            'day': today,
+            'copied': 0,
+            'warehouse_verified': 0,
+            'media_updated': 0,
+        }
+    return state
+
+
+def save_state(state_dir: Path, state: dict[str, Any]) -> None:
+    write_json(Path(state_dir) / 'state.json', state)
+
+
+def _send_feishu_alert(
+    cfg: AutopilotConfig,
+    state: dict[str, Any],
+    *,
+    alert_key: str,
+    title: str,
+    color: str,
+    markdown: str,
+    dedupe: bool = True,
+) -> bool:
+    if dedupe and state.get('last_alert_key') == alert_key:
+        return False
+    notifier = cfg.resolved_notifier()
+    if notifier is None or not Path(notifier).is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(notifier), '--title', title, '--color', color, '--markdown-stdin'],
+            input=markdown,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            capture_output=True,
+            timeout=25,
+        )
+        if proc.returncode == 0:
+            if dedupe:
+                state['last_alert_key'] = alert_key
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def refresh_distribution_packs(cfg: AutopilotConfig) -> dict[str, Any]:
+    """Invoke tb-auto's exporter to refresh ~/.tb-auto/distribution-packs read-only into packs."""
+    tb_dir = cfg.resolved_tb_auto_dir()
+    if tb_dir is None:
+        return {'refreshed': False, 'reason': 'tb_auto_dir_not_found'}
+    tb_py = tb_dir / '.venv' / 'Scripts' / 'python.exe'
+    if not tb_py.is_file():
+        tb_py = Path(sys.executable)
+    script = tb_dir / 'scripts' / 'pipeline_business_ops.py'
+    if not script.is_file():
+        return {'refreshed': False, 'reason': 'pipeline_business_ops_missing'}
+    try:
+        proc = subprocess.run(
+            [str(tb_py), str(script), 'distribute', '--all-published', '--targets', 'doudian', '--no-draft'],
+            cwd=str(tb_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=90,
+        )
+        return {'refreshed': proc.returncode == 0, 'returncode': proc.returncode}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {'refreshed': False, 'reason': str(exc)[:200]}
+
+
+def _fit_title_units(title: str, max_units: int = MAX_UNITS) -> str:
+    text = (title or '').strip()
+    while text and title_units(text) > max_units:
+        text = text[:-1].strip()
+    return text
+
+
+def discover_eligible_packs(packs_dir: Path, state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return validated doudian distribution manifests not already completed or parked."""
+    root = Path(packs_dir)
+    if not root.is_dir():
+        return []
+    items_state = state.get('items') or {}
+    eligible: list[dict[str, Any]] = []
+    for manifest_path in sorted(root.glob('ali-*/doudian/manifest.json')):
+        try:
+            manifest = read_json(manifest_path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        offer_id = str(manifest.get('source_offer_id') or '').strip()
+        if not offer_id.isdigit():
+            continue
+        existing = items_state.get(offer_id) or {}
+        if existing.get('stage') in TERMINAL_OR_HOLD_STAGES:
+            continue
+        title = _fit_title_units(str(manifest.get('title') or ''))
+        _, title_errors = validate_title(title)
+        if title_errors:
+            continue
+        mains = [Path(p) for p in (manifest.get('mains') or [])]
+        details = [Path(p) for p in (manifest.get('details') or [])]
+        if len(mains) < 5 or not all(p.is_file() for p in mains[:5]):
+            continue
+        if len(details) < 1 or not all(p.is_file() for p in details[:6]):
+            continue
+        pricing = manifest.get('pricing_breakdown') or {}
+        purchase_price = pricing.get('purchase_price_cny')
+        if not isinstance(purchase_price, (int, float)) or float(purchase_price) <= 0:
+            continue
+        eligible.append({
+            'offer_id': offer_id,
+            'job_id': str(manifest.get('source_job_id') or manifest_path.parent.parent.name),
+            'title': title,
+            'purchase_price': str(round(float(purchase_price), 2)),
+            'mains': [str(p) for p in mains[:5]],
+            'details': [str(p) for p in details[:6]],
+            'manifest_path': str(manifest_path),
+            'offer_url': f'https://detail.1688.com/offer/{offer_id}.html',
+        })
+    return eligible
+
+
+def _stage_media_assets(staging_dir: Path, mains: list[str], details: list[str]) -> Path:
+    """Copy pack images into a fresh staging directory using jobs.prepare()'s exact names."""
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    for idx, src in enumerate(mains[:5], start=1):
+        src_path = Path(src)
+        ext = src_path.suffix.lower() if src_path.suffix.lower() in ('.jpg', '.jpeg', '.png') else '.jpg'
+        shutil.copy2(src_path, staging_dir / f'main_0{idx}{ext}')
+    for idx, src in enumerate(details, start=1):
+        src_path = Path(src)
+        ext = src_path.suffix.lower() if src_path.suffix.lower() in ('.jpg', '.jpeg', '.png') else '.jpg'
+        shutil.copy2(src_path, staging_dir / f'detail_{idx}{ext}')
+    return staging_dir
+
+
+def _close_owned_tabs(bridge: EgoBridge) -> None:
+    """Close only agent-owned tabs in this autopilot's isolated Ego session."""
+    try:
+        listed = bridge.command('list_tabs') or {}
+    except Exception:
+        return
+    for tab in listed.get('tabs') or []:
+        if not tab.get('owned') or not tab.get('tabId'):
+            continue
+        try:
+            bridge.command('attach_tab', {'tabId': tab['tabId']})
+            bridge.command('close_tab')
+        except Exception:
+            pass
+
+
+def _default_session_probe(session: str) -> dict[str, Any]:
+    bridge = EgoBridge(session=session)
+    try:
+        bridge.require_ready()
+        pages = DropshipPages(bridge)
+        pages.navigate_miaoshou(OPPORTUNITY_PATH)
+        time.sleep(10)
+        return pages.check_session()
+    finally:
+        _close_owned_tabs(bridge)
+
+
+def _default_media_publisher(
+    *,
+    cfg: AutopilotConfig,
+    offer_id: str,
+    product_id: str,
+    title: str,
+    mains: list[str],
+    details: list[str],
+) -> dict[str, Any]:
+    staging = _stage_media_assets(
+        Path(cfg.state_dir) / 'media-staging' / offer_id,
+        mains,
+        details,
+    )
+    edit_url = f'https://fxg.jinritemai.com/ffa/g/create?product_id={product_id}'
+    prep = prepare_media_job(staging, title, edit_url, cfg.shop, jobs_root=cfg.jobs_root)
+    job_dir = Path(prep['job_dir'])
+    bridge = EgoBridge(session=cfg.session)
+    try:
+        editor = Editor(bridge)
+        wf = Workflow(job_dir, editor)
+        if prep['state'].get('stage') == 'prepared':
+            wf.upload(apply=True)
+            wf.submit(apply=True)
+        else:
+            wf.reload()
+            if wf.state.get('stage') == 'uploaded':
+                wf.submit(apply=True)
+            elif wf.state.get('stage') in ('submitting', 'submitted'):
+                wf.verify()
+        return {'verified': True, 'job_dir': str(job_dir), 'stage': 'saved'}
+    finally:
+        _close_owned_tabs(bridge)
+
+
+def _record_item(
+    state: dict[str, Any],
+    offer_id: str,
+    **fields: Any,
+) -> dict[str, Any]:
+    items = state.setdefault('items', {})
+    entry = dict(items.get(offer_id) or {'source_offer_id': offer_id})
+    entry.update(fields)
+    entry['updated_at'] = _now_iso()
+    items[offer_id] = entry
+    return entry
+
+
+def _handle_verify_result(
+    cfg: AutopilotConfig,
+    state: dict[str, Any],
+    pack: dict[str, Any],
+    verify_res: dict[str, Any],
+    media_publisher: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    offer_id = pack['offer_id']
+    target_id = verify_res.get('target_product_id') or (state['items'].get(offer_id) or {}).get('target_product_id')
+    stage = verify_res.get('stage')
+    manual_attrs = verify_res.get('manual_attributes')
+
+    if manual_attrs:
+        entry = _record_item(
+            state,
+            offer_id,
+            job_id=pack.get('job_id'),
+            title=pack.get('title'),
+            target_product_id=target_id,
+            stage='manual_attributes_required',
+            missing_attributes=manual_attrs,
+            last_error='manual_attributes_required',
+        )
+        _send_feishu_alert(
+            cfg,
+            state,
+            alert_key=f'doudian-manual-attrs:{offer_id}',
+            title='抖店新品待人工补必填属性',
+            color='orange',
+            markdown=(
+                f'- 商品：{pack.get("title")}\n'
+                f'- 1688 ID：`{offer_id}` / 抖店 ID：`{target_id}`\n'
+                f'- 处理：已停在仓库/草稿箱，未编造属性；请在妙手/抖店后台补齐必填项后处理。'
+            ),
+        )
+        return {'offer_id': offer_id, 'outcome': 'manual_attributes_required', 'item': entry}
+
+    if stage == 'blocked':
+        entry = _record_item(
+            state,
+            offer_id,
+            job_id=pack.get('job_id'),
+            title=pack.get('title'),
+            stage='blocked',
+            last_error=verify_res.get('copy_outcome') or 'copy_failed',
+        )
+        return {'offer_id': offer_id, 'outcome': 'blocked', 'item': entry}
+
+    if not target_id:
+        entry = _record_item(
+            state,
+            offer_id,
+            job_id=pack.get('job_id'),
+            title=pack.get('title'),
+            stage='unknown',
+        )
+        return {'offer_id': offer_id, 'outcome': 'unknown', 'item': entry}
+
+    state['daily_quotas']['copied'] = int(state['daily_quotas'].get('copied', 0)) + 1
+    if not cfg.apply_media:
+        entry = _record_item(
+            state,
+            offer_id,
+            job_id=pack.get('job_id'),
+            title=pack.get('title'),
+            target_product_id=target_id,
+            stage='warehouse_verified',
+            last_error='',
+        )
+        state['daily_quotas']['warehouse_verified'] = int(state['daily_quotas'].get('warehouse_verified', 0)) + 1
+        return {'offer_id': offer_id, 'outcome': 'warehouse_verified', 'item': entry}
+
+    try:
+        pub = media_publisher(
+            cfg=cfg,
+            offer_id=offer_id,
+            product_id=str(target_id),
+            title=pack['title'],
+            mains=pack['mains'],
+            details=pack['details'],
+        )
+    except DoudianError as exc:
+        if exc.code in ('platform_validation', 'platform_rejected'):
+            entry = _record_item(
+                state,
+                offer_id,
+                job_id=pack.get('job_id'),
+                title=pack.get('title'),
+                target_product_id=target_id,
+                stage='manual_attributes_required',
+                last_error=f'{exc.code}: {exc}',
+            )
+            _send_feishu_alert(
+                cfg,
+                state,
+                alert_key=f'doudian-validation:{offer_id}',
+                title='抖店新品图文发布受阻（需补必填/处理驳回）',
+                color='orange',
+                markdown=(
+                    f'- 商品：{pack.get("title")}\n'
+                    f'- 1688 ID：`{offer_id}` / 抖店 ID：`{target_id}`\n'
+                    f'- 原因：`{exc.code}` — {exc}'
+                ),
+            )
+            return {'offer_id': offer_id, 'outcome': 'manual_attributes_required', 'item': entry}
+        raise
+
+    state['daily_quotas']['media_updated'] = int(state['daily_quotas'].get('media_updated', 0)) + 1
+    state['daily_quotas']['warehouse_verified'] = int(state['daily_quotas'].get('warehouse_verified', 0)) + 1
+    entry = _record_item(
+        state,
+        offer_id,
+        job_id=pack.get('job_id'),
+        title=pack.get('title'),
+        target_product_id=target_id,
+        media_job_dir=pub.get('job_dir'),
+        stage='warehouse_verified',
+        last_error='',
+    )
+    _send_feishu_alert(
+        cfg,
+        state,
+        alert_key=f'doudian-verified:{target_id}',
+        title='E5 抖店新品已自动入仓（待上架）',
+        color='green',
+        markdown=(
+            f'- 店铺：{cfg.shop}\n'
+            f'- 商品：{pack.get("title")}\n'
+            f'- 抖店 ID：`{target_id}`（货架：`放入仓库`）\n'
+            f'- 源 1688：`{offer_id}` | 主图 5/5 + 详情 {len(pack["details"])} 张已核验'
+        ),
+        dedupe=False,
+    )
+    return {'offer_id': offer_id, 'outcome': 'warehouse_verified', 'item': entry}
+
+
+def build_status(cfg: AutopilotConfig, *, busy_checker: Callable[[], bool] | None = None) -> dict[str, Any]:
+    state = load_state(cfg.state_dir)
+    eligible = discover_eligible_packs(cfg.distribution_packs_dir, state)
+    items = state.get('items') or {}
+    stage_counts: dict[str, int] = {}
+    for item in items.values():
+        st = str(item.get('stage') or 'unknown')
+        stage_counts[st] = stage_counts.get(st, 0) + 1
+    tb_busy = (busy_checker or is_tb_auto_busy)()
+    return {
+        'ok': True,
+        'shop': cfg.shop,
+        'tb_auto_busy': tb_busy,
+        'circuit_breaker': state['circuit_breaker'],
+        'daily_quotas': state['daily_quotas'],
+        'max_daily': cfg.max_daily,
+        'eligible_pack_count': len(eligible),
+        'eligible_offer_ids': [p['offer_id'] for p in eligible[:20]],
+        'stage_counts': stage_counts,
+        'unknown_items': [k for k, v in items.items() if v.get('stage') == 'unknown'],
+        'manual_attributes_items': [
+            {'offer_id': k, 'product_id': v.get('target_product_id'), 'error': v.get('last_error')}
+            for k, v in items.items()
+            if v.get('stage') == 'manual_attributes_required'
+        ],
+        'warehouse_verified_ids': [
+            v.get('target_product_id') for v in items.values() if v.get('stage') == 'warehouse_verified'
+        ],
+        'last_run_at': state.get('last_run_at'),
+        'last_run_status': state.get('last_run_status'),
+    }
+
+
+def reset_breaker(cfg: AutopilotConfig, reason: str) -> dict[str, Any]:
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    with Lock(cfg.state_dir / 'autopilot.lock'):
+        state = load_state(cfg.state_dir)
+        state['circuit_breaker'] = {
+            'tripped': False,
+            'reason': f'reset:{reason}',
+            'detail': '',
+            'tripped_at': '',
+        }
+        state['last_alert_key'] = ''
+        save_state(cfg.state_dir, state)
+    return {'ok': True, 'circuit_breaker': state['circuit_breaker']}
+
+
+def set_breaker(cfg: AutopilotConfig, reason: str, detail: str = '') -> dict[str, Any]:
+    """Manually trip circuit_breaker without sending alerts (e.g. initial login gate)."""
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    with Lock(cfg.state_dir / 'autopilot.lock'):
+        state = load_state(cfg.state_dir)
+        state['circuit_breaker'] = {
+            'tripped': True,
+            'reason': reason,
+            'detail': detail[:400],
+            'tripped_at': _now_iso(),
+        }
+        save_state(cfg.state_dir, state)
+    return {'ok': True, 'circuit_breaker': state['circuit_breaker']}
+
+
+def run_tick(
+    cfg: AutopilotConfig,
+    *,
+    busy_checker: Callable[[], bool] | None = None,
+    session_probe: Callable[[str], dict[str, Any]] | None = None,
+    media_publisher: Callable[..., dict[str, Any]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    prepare_fn: Callable[..., dict[str, Any]] = dropship.prepare_task,
+    run_task_fn: Callable[[Any], dict[str, Any]] = dropship.run_task,
+) -> dict[str, Any]:
+    """Execute one fail-closed Douyin Shop listing tick."""
+    check_busy = busy_checker or is_tb_auto_busy
+    probe_session = session_probe or _default_session_probe
+    publish_media = media_publisher or _default_media_publisher
+
+    if cfg.dry_run:
+        status = build_status(cfg, busy_checker=check_busy)
+        status['dry_run'] = True
+        status['exit_code'] = EXIT_CIRCUIT_BREAKER if status['circuit_breaker'].get('tripped') else EXIT_OK
+        return status
+
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    with Lock(cfg.state_dir / 'autopilot.lock'):
+        state = load_state(cfg.state_dir)
+        if state['circuit_breaker'].get('tripped'):
+            return {
+                'ok': False,
+                'exit_code': EXIT_CIRCUIT_BREAKER,
+                'reason': 'circuit_breaker_tripped',
+                'circuit_breaker': state['circuit_breaker'],
+            }
+        if check_busy():
+            return {
+                'ok': False,
+                'exit_code': EXIT_LOCK_BUSY,
+                'reason': 'tb_auto_busy',
+            }
+        if int(state['daily_quotas'].get('warehouse_verified', 0)) >= cfg.max_daily:
+            state['last_run_at'] = _now_iso()
+            state['last_run_status'] = 'daily_quota_reached'
+            save_state(cfg.state_dir, state)
+            return {
+                'ok': True,
+                'exit_code': EXIT_OK,
+                'reason': 'daily_quota_reached',
+                'daily_quotas': state['daily_quotas'],
+            }
+
+        refresh_info = {'refreshed': False, 'skipped': True}
+        if not cfg.skip_refresh_packs:
+            refresh_info = refresh_distribution_packs(cfg)
+
+        eligible = discover_eligible_packs(cfg.distribution_packs_dir, state)
+        pack_by_offer = {p['offer_id']: p for p in eligible}
+        unknown_entries = [
+            (offer_id, item)
+            for offer_id, item in (state.get('items') or {}).items()
+            if item.get('stage') == 'unknown' and item.get('dropship_task_id')
+        ]
+
+        if not unknown_entries and not eligible:
+            state['last_run_at'] = _now_iso()
+            state['last_run_status'] = 'nothing_to_do'
+            save_state(cfg.state_dir, state)
+            return {
+                'ok': True,
+                'exit_code': EXIT_OK,
+                'reason': 'nothing_to_do',
+                'refresh': refresh_info,
+            }
+
+        try:
+            sess = probe_session(cfg.session)
+        except DoudianError as exc:
+            if exc.code in BREAKER_ERROR_CODES or exc.waiting:
+                return _trip_breaker(
+                    cfg,
+                    state,
+                    reason=exc.code,
+                    detail=str(exc),
+                )
+            raise
+
+        if sess.get('login_required'):
+            return _trip_breaker(
+                cfg,
+                state,
+                reason='doudian_auth_required',
+                detail=f"{sess.get('login_marker') or '登录失效'} ({sess.get('page_url') or ''})",
+            )
+
+        outcomes: list[dict[str, Any]] = []
+        try:
+            # 1) Never re-apply unknown tasks: verify read-only first.
+            for offer_id, item in unknown_entries[: cfg.max_per_tick]:
+                task_id = item['dropship_task_id']
+                verify_res = run_task_fn(argparse.Namespace(
+                    task_id=task_id,
+                    apply=True,
+                    readback_only=True,
+                    data_root=str(cfg.dropship_root),
+                    session=cfg.session,
+                ))
+                pack = pack_by_offer.get(offer_id) or {
+                    'offer_id': offer_id,
+                    'job_id': item.get('job_id', f'ali-{offer_id}'),
+                    'title': item.get('title', ''),
+                    'mains': [],
+                    'details': [],
+                }
+                outcomes.append(_handle_verify_result(cfg, state, pack, verify_res, publish_media))
+                save_state(cfg.state_dir, state)
+
+            # 2) Process new eligible packs up to max_per_tick total actions.
+            remaining_slots = max(0, cfg.max_per_tick - len(outcomes))
+            for pack in eligible:
+                if remaining_slots <= 0:
+                    break
+                offer_id = pack['offer_id']
+                if (state.get('items') or {}).get(offer_id, {}).get('stage') == 'unknown':
+                    continue
+                prep = prepare_fn(
+                    source_product_id=offer_id,
+                    offer_url=pack['offer_url'],
+                    shop=cfg.shop,
+                    source_price=pack['purchase_price'],
+                    multiplier=cfg.multiplier,
+                    addition=cfg.addition,
+                    root=cfg.dropship_root,
+                    source_title=pack['title'],
+                    allow_risk=False,
+                )
+                task_id = prep['task_id']
+                precheck = prep.get('category_precheck') or {}
+                if precheck.get('risk') == 'high' and not precheck.get('allow_risk'):
+                    entry = _record_item(
+                        state,
+                        offer_id,
+                        job_id=pack['job_id'],
+                        dropship_task_id=task_id,
+                        title=pack['title'],
+                        stage='blocked_high_risk',
+                        last_error='category_precheck_high_risk',
+                    )
+                    outcomes.append({'offer_id': offer_id, 'outcome': 'blocked_high_risk', 'item': entry})
+                    save_state(cfg.state_dir, state)
+                    continue
+
+                stage = prep.get('stage')
+                _record_item(
+                    state,
+                    offer_id,
+                    job_id=pack['job_id'],
+                    dropship_task_id=task_id,
+                    title=pack['title'],
+                    stage=stage,
+                )
+                save_state(cfg.state_dir, state)
+
+                if stage == 'prepared':
+                    res1 = run_task_fn(argparse.Namespace(
+                        task_id=task_id,
+                        apply=True,
+                        data_root=str(cfg.dropship_root),
+                        session=cfg.session,
+                    ))
+                    stage = res1.get('stage', stage)
+                    _record_item(state, offer_id, stage=stage)
+                    save_state(cfg.state_dir, state)
+
+                if stage == 'settings_verified':
+                    res2 = run_task_fn(argparse.Namespace(
+                        task_id=task_id,
+                        apply=True,
+                        data_root=str(cfg.dropship_root),
+                        session=cfg.session,
+                    ))
+                    stage = res2.get('stage', 'unknown')
+                    _record_item(state, offer_id, stage=stage)
+                    save_state(cfg.state_dir, state)
+                    sleep_fn(float(dropship.SETTLE_SECONDS))
+
+                verify_res = run_task_fn(argparse.Namespace(
+                    task_id=task_id,
+                    apply=True,
+                    readback_only=True,
+                    data_root=str(cfg.dropship_root),
+                    session=cfg.session,
+                ))
+                outcomes.append(_handle_verify_result(cfg, state, pack, verify_res, publish_media))
+                save_state(cfg.state_dir, state)
+                remaining_slots -= 1
+
+            state['last_run_at'] = _now_iso()
+            state['last_run_status'] = 'ok'
+            save_state(cfg.state_dir, state)
+            return {
+                'ok': True,
+                'exit_code': EXIT_OK,
+                'refresh': refresh_info,
+                'outcomes': outcomes,
+                'daily_quotas': state['daily_quotas'],
+            }
+        except DoudianError as exc:
+            if exc.code in BREAKER_ERROR_CODES or exc.waiting:
+                return _trip_breaker(cfg, state, reason=exc.code, detail=str(exc))
+            state['last_run_at'] = _now_iso()
+            state['last_run_status'] = f'error:{exc.code}'
+            save_state(cfg.state_dir, state)
+            return {
+                'ok': False,
+                'exit_code': EXIT_RETRYABLE,
+                'error_code': exc.code,
+                'error': str(exc),
+                'outcomes': outcomes,
+            }
+
+
+def _trip_breaker(
+    cfg: AutopilotConfig,
+    state: dict[str, Any],
+    *,
+    reason: str,
+    detail: str,
+) -> dict[str, Any]:
+    state['circuit_breaker'] = {
+        'tripped': True,
+        'reason': reason,
+        'detail': detail[:400],
+        'tripped_at': _now_iso(),
+    }
+    state['last_run_at'] = _now_iso()
+    state['last_run_status'] = f'breaker:{reason}'
+    _send_feishu_alert(
+        cfg,
+        state,
+        alert_key=f'doudian-breaker:{reason}',
+        title='E5 抖店挂机已熔断（需要处理登录/环境）',
+        color='red',
+        markdown=(
+            f'- 原因：`{reason}`\n'
+            f'- 详情：{detail[:300]}\n'
+            f'- 解除：处理完毕后在 E5 运行 `e5_doudian_autopilot.py reset-breaker --reason fixed`'
+        ),
+    )
+    save_state(cfg.state_dir, state)
+    return {
+        'ok': False,
+        'exit_code': EXIT_CIRCUIT_BREAKER,
+        'reason': 'circuit_breaker_tripped',
+        'circuit_breaker': state['circuit_breaker'],
+    }
