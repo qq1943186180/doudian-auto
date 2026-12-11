@@ -343,3 +343,56 @@ def test_session_cleanup_runs_after_task_steps_not_before(tmp_path):
     assert events[0] == 'probe'
     assert events[-1] == 'cleanup'
     assert events.index('verify') < events.index('cleanup')
+
+
+def test_normalize_formula_number():
+    assert autopilot._normalize_formula_number('2.0') == '2'
+    assert autopilot._normalize_formula_number('7.00') == '7'
+    assert autopilot._normalize_formula_number('2.50') == '2.5'
+    assert autopilot._normalize_formula_number('100') == '100'
+    assert autopilot._normalize_formula_number('0.0') == '0'
+
+
+def test_task_conflict_marks_blocked_and_advances_to_next_pack(tmp_path):
+    packs = tmp_path / 'packs'
+    _make_pack(packs, '9101')
+    _make_pack(packs, '9102')
+    cfg = autopilot.AutopilotConfig(
+        state_dir=tmp_path / 'state',
+        dropship_root=tmp_path / 'dropship',
+        jobs_root=tmp_path / 'jobs',
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+        apply_media=False,
+    )
+
+    def fake_prepare(**kwargs):
+        oid = kwargs['source_product_id']
+        if oid == '9101':
+            raise DoudianError('dropship_task_conflict', '已有任务计划与当前输入不一致。')
+        assert kwargs['multiplier'] == '2'
+        assert kwargs['addition'] == '7'
+        return {
+            'task_id': f'dropship-{oid}-0123456789abcdef',
+            'stage': 'prepared',
+            'category_precheck': {'risk': 'low'},
+        }
+
+    def fake_run_task(args):
+        if getattr(args, 'readback_only', False):
+            return {'task_id': args.task_id, 'stage': 'copied', 'target_product_id': '3857666666666666666'}
+        return {'task_id': args.task_id, 'stage': 'unknown'}
+
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {'login_required': False, 'channel': 'miaoshou'},
+        session_cleanup=lambda _s: None,
+        sleep_fn=lambda _sec: None,
+        prepare_fn=fake_prepare,
+        run_task_fn=fake_run_task,
+    )
+    assert res['exit_code'] == autopilot.EXIT_OK
+    saved = autopilot.load_state(tmp_path / 'state')
+    assert saved['items']['9101']['stage'] == 'blocked'
+    assert saved['items']['9102']['stage'] == 'warehouse_verified'

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import json
 import os
 from pathlib import Path
@@ -77,6 +78,21 @@ def _today_str() -> str:
     return datetime.now().strftime('%Y-%m-%d')
 
 
+def _normalize_formula_number(value: str) -> str:
+    """Format whole numbers without '.0' (e.g. '2.0' -> '2') to match Miaoshou persistence."""
+    text = str(value).strip()
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return text
+    if not dec.is_finite():
+        return text
+    normalized = format(dec.normalize(), 'f')
+    if '.' in normalized:
+        normalized = normalized.rstrip('0').rstrip('.')
+    return normalized or '0'
+
+
 def is_tb_auto_busy() -> bool:
     """Return True if another process on Windows holds tb-auto's single-instance mutex."""
     if os.name != 'nt':
@@ -122,8 +138,8 @@ class AutopilotConfig:
     distribution_packs_dir: Path = Path.home() / '.tb-auto' / 'distribution-packs'
     max_daily: int = 10
     max_per_tick: int = 1
-    multiplier: str = '2.0'
-    addition: str = '7.0'
+    multiplier: str = '2'
+    addition: str = '7'
     apply_media: bool = True
     dry_run: bool = False
     skip_refresh_packs: bool = False
@@ -737,18 +753,46 @@ def run_tick(
                 offer_id = pack['offer_id']
                 if (state.get('items') or {}).get(offer_id, {}).get('stage') == 'unknown':
                     continue
-                prep = prepare_fn(
-                    source_product_id=offer_id,
-                    offer_url=pack['offer_url'],
-                    shop=cfg.shop,
-                    source_price=pack['purchase_price'],
-                    multiplier=cfg.multiplier,
-                    addition=cfg.addition,
-                    root=cfg.dropship_root,
-                    source_title=pack['title'],
-                    allow_risk=False,
-                )
+                try:
+                    prep = prepare_fn(
+                        source_product_id=offer_id,
+                        offer_url=pack['offer_url'],
+                        shop=cfg.shop,
+                        source_price=pack['purchase_price'],
+                        multiplier=_normalize_formula_number(cfg.multiplier),
+                        addition=_normalize_formula_number(cfg.addition),
+                        root=cfg.dropship_root,
+                        source_title=pack['title'],
+                        allow_risk=False,
+                    )
+                except DoudianError as exc:
+                    if exc.code == 'dropship_task_conflict':
+                        entry = _record_item(
+                            state,
+                            offer_id,
+                            job_id=pack['job_id'],
+                            title=pack['title'],
+                            stage='blocked',
+                            last_error=f'{exc.code}: {exc}',
+                        )
+                        outcomes.append({'offer_id': offer_id, 'outcome': 'blocked', 'item': entry})
+                        save_state(cfg.state_dir, state)
+                        continue
+                    raise
                 task_id = prep['task_id']
+                if prep.get('stage') == 'blocked':
+                    entry = _record_item(
+                        state,
+                        offer_id,
+                        job_id=pack['job_id'],
+                        dropship_task_id=task_id,
+                        title=pack['title'],
+                        stage='blocked',
+                        last_error='dropship_task_blocked',
+                    )
+                    outcomes.append({'offer_id': offer_id, 'outcome': 'blocked', 'item': entry})
+                    save_state(cfg.state_dir, state)
+                    continue
                 precheck = prep.get('category_precheck') or {}
                 if precheck.get('risk') == 'high' and not precheck.get('allow_risk'):
                     entry = _record_item(
