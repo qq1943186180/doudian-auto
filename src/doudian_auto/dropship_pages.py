@@ -636,6 +636,29 @@ return {status:'ok',textarea_value:ta.value,clicked:'开始批量抓取商品'};
 })()""".replace('__PAYLOAD__', _js({'offer_url': offer_url}))
         return self._evaluate(code, page_name='商品上货页')
 
+    def dismiss_move_notice(self):
+        """Dismiss Miaoshou's non-blocking '建议提升店铺动销' modal by clicking '跳过设置，继续搬家'."""
+        code = """(()=>{const u=new URL(location.href);
+if(u.hostname!=='v2-dd.chengji-inc.com'||u.pathname!=='/move/move')
+ return {status:'ok',dismissed:false};
+const dialogs=[...document.querySelectorAll('.el-dialog,.el-message-box')]
+ .filter(el=>el.offsetParent!==null&&(el.innerText||'').indexOf('建议提升店铺动销')>=0);
+if(!dialogs.length)return {status:'ok',dismissed:false};
+const dlg=dialogs[0];
+const skip=[...dlg.querySelectorAll('button')]
+ .filter(b=>b.offsetParent!==null&&!b.disabled&&(b.innerText||'').replace(/\\s+/g,'').indexOf('跳过设置')>=0);
+if(skip.length!==1)return {status:'layout_changed',reason:'move_notice_skip_button',count:skip.length};
+const dontShow=[...dlg.querySelectorAll('label,input[type=checkbox]')]
+ .find(x=>(x.innerText||x.closest('label')?.innerText||'').indexOf('不再弹出')>=0);
+if(dontShow){
+ const cb=dontShow.tagName==='INPUT'?dontShow:dontShow.querySelector('input[type=checkbox]');
+ if(cb&&!cb.checked&&typeof dontShow.click==='function')dontShow.click();
+}
+skip[0].click();
+return {status:'ok',dismissed:true,clicked:'跳过设置，继续搬家'};
+})()"""
+        return self._evaluate(code, page_name='商品上货页弹窗')
+
     def read_fetch_result(self):
         """读抓取结果页的成功/跳过/失败计数。
 

@@ -848,6 +848,8 @@ def _wait_for_fetch_result(pages, *, attempts=12, interval=4):
     last = {}
     first_url = None
     for _ in range(attempts):
+        if hasattr(pages, 'dismiss_move_notice'):
+            pages.dismiss_move_notice()
         last = pages.read_fetch_result()
         url = last.get('page_url')
         if first_url is None:

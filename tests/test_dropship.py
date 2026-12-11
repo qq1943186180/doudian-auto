@@ -1027,3 +1027,31 @@ def test_verify_history_outcomes_never_replay_copy(tmp_path, monkeypatch, sequen
     if expected_stage != 'copied':
         with pytest.raises(DoudianError):
             mark_copy_intent(job)
+
+
+def test_wait_for_fetch_result_dismisses_move_notice():
+    """弹出「建议提升店铺动销」提示时自动跳过设置并继续轮询。"""
+    from doudian_auto.dropship import _wait_for_fetch_result
+
+    class _NoticePages:
+        def __init__(self):
+            self.dismissed = False
+            self.reads = 0
+
+        def dismiss_move_notice(self):
+            self.dismissed = True
+            return {'status': 'ok', 'dismissed': True}
+
+        def read_fetch_result(self):
+            self.reads += 1
+            if not self.dismissed:
+                return {'status': 'ok', 'page_url': 'https://v2-dd.chengji-inc.com/move/move',
+                        'success_count': None, 'skipped_count': None}
+            return {'status': 'ok', 'page_url': 'https://v2-dd.chengji-inc.com/move/move',
+                    'success_count': '1', 'skipped_count': '0', 'all_skipped_notice': False}
+
+    pages = _NoticePages()
+    res = _wait_for_fetch_result(pages, attempts=2, interval=0)
+    assert pages.dismissed is True
+    assert pages.reads == 1
+    assert res['success_count'] == '1'
