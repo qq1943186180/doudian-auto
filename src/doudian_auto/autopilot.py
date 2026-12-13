@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -52,6 +53,8 @@ TERMINAL_OR_HOLD_STAGES = frozenset({
     'blocked',
     'blocked_high_risk',
     'manual_attributes_required',
+    'bundle_review_required',
+    'media_review_required',
 })
 
 BREAKER_ERROR_CODES = frozenset({
@@ -273,6 +276,20 @@ def _fit_title_units(title: str, max_units: int = MAX_UNITS) -> str:
     return text
 
 
+_BUNDLE = re.compile(r'(?:[0-9一二三四五六七八九十两]+件套(?:装)?|套装|全套|组合装)')
+
+
+def _listing_title(manifest):
+    title = str(manifest.get('title') or '')
+    # 分发包可能只包含有货的子集，不能用它证明最低价规格也是套装。
+    if _BUNDLE.search(title):
+        specs = list(manifest.get('sku_price_map') or {})
+        title = _BUNDLE.sub('', title)
+        if '可选' not in title and len(specs) > 1:
+            title = _fit_title_units(title, MAX_UNITS - title_units('多款可选')) + '多款可选'
+    return _fit_title_units(title)
+
+
 def discover_eligible_packs(packs_dir: Path, state: dict[str, Any]) -> list[dict[str, Any]]:
     """Return validated doudian distribution manifests not already completed or parked."""
     root = Path(packs_dir)
@@ -293,7 +310,7 @@ def discover_eligible_packs(packs_dir: Path, state: dict[str, Any]) -> list[dict
         existing = items_state.get(offer_id) or {}
         if existing.get('stage') in TERMINAL_OR_HOLD_STAGES:
             continue
-        title = _fit_title_units(str(manifest.get('title') or ''))
+        title = _listing_title(manifest)
         _, title_errors = validate_title(title)
         if title_errors:
             continue
@@ -370,6 +387,18 @@ def _default_session_cleanup(session: str) -> None:
     _close_owned_tabs(EgoBridge(session=session))
 
 
+class _WarehouseEditor(Editor):
+    def check(self, manifest):
+        result = super().check(manifest)
+        self.require_warehouse(manifest)
+        return result
+
+    def require_warehouse(self, manifest):
+        status = DropshipPages(self.bridge).read_review_status(product_id=manifest['product_id'])
+        if status.get('warehouse_selected') is not True:
+            raise DoudianError('warehouse_unconfirmed', '未明确选中商品状态「下架」，禁止提交。')
+
+
 def _default_media_publisher(
     *,
     cfg: AutopilotConfig,
@@ -389,18 +418,24 @@ def _default_media_publisher(
     job_dir = Path(prep['job_dir'])
     bridge = EgoBridge(session=cfg.session)
     try:
-        editor = Editor(bridge)
+        editor = _WarehouseEditor(bridge)
         wf = Workflow(job_dir, editor)
         if prep['state'].get('stage') == 'prepared':
             wf.upload(apply=True)
-            wf.submit(apply=True)
+            result = wf.submit(apply=True)
         else:
             wf.reload()
-            if wf.state.get('stage') == 'uploaded':
-                wf.submit(apply=True)
-            elif wf.state.get('stage') in ('submitting', 'submitted'):
-                wf.verify()
-        return {'verified': True, 'job_dir': str(job_dir), 'stage': 'saved'}
+            stage = wf.state.get('stage')
+            if stage == 'uploaded' and not wf.state.get('last_error'):
+                result = wf.submit(apply=True)
+            elif stage in ('submitting', 'submitted', 'saved'):
+                result = wf.verify()
+            else:
+                raise DoudianError('media_incomplete', f'保留原图文任务，当前阶段 {stage}')
+        if result.get('verified') is not True or result.get('stage') != 'saved':
+            raise DoudianError('media_incomplete', '未独立读回完整图文，不能记为入仓。')
+        editor.require_warehouse(wf.manifest)
+        return result
     finally:
         _close_owned_tabs(bridge)
 
@@ -416,6 +451,74 @@ def _record_item(
     entry['updated_at'] = _now_iso()
     items[offer_id] = entry
     return entry
+
+
+def _size_from_skus(names):
+    """只提取每个款式明示的尺寸。颜色可合并，同款异尺寸或缺失时交人工。"""
+    sizes = {}
+    for name in names:
+        m = re.fullmatch(r'[\u4e00-\u9fff]{0,6}?(围巾|帽子带球)(\d+(?:\.\d+)?cm(?:宽|\*|×)\d+(?:\.\d+)?cm[长高])', name)
+        if not m:
+            return None
+        kind, size = m.groups()
+        if any(Decimal(x) <= 0 for x in re.findall(r'\d+(?:\.\d+)?', size)):
+            return None
+        if sizes.setdefault(kind, size) != size:
+            return None
+    return '，'.join(k + v for k, v in sizes.items()) or None
+
+
+def _verify_copy(cfg, task_id, run_task):
+    """历史行只能证明复制，必须在原任务上继续核对官方商品。"""
+    args = argparse.Namespace(task_id=task_id, apply=True, readback_only=True,
+                              data_root=str(cfg.dropship_root), session=cfg.session)
+    first = run_task(args)
+    if first.get('stage') != 'copied' or not first.get('target_product_id'):
+        return first
+    target = str(first['target_product_id'])
+    checklist = first.get('manual_attributes')
+    job = Path(cfg.dropship_root) / task_id
+    if checklist:
+        if str(checklist.get('target_product_id')) != target or checklist.get('missing_count') != 1:
+            return first
+        fields = [x.get('attribute') for x in checklist.get('items', [])]
+        if fields != ['尺寸'] or not cfg.apply_media:
+            return first
+        ds = read_json(job / 'state.json')
+        expected = ds.get('expected_skus') or {}
+        size = _size_from_skus(expected)
+        if not size or str(ds.get('target_product_id')) != target:
+            return first
+        checklist['sku_size_candidate'] = size
+    result = run_task(args)
+    report = result.get('verification') or {}
+    if str(report.get('product_id') or result.get('target_product_id') or target) != target:
+        return {'stage': 'blocked', 'target_product_id': target, 'copy_outcome': 'target_id_changed'}
+    result['target_product_id'] = target
+    if not checklist:
+        return result
+    # 只有同店、同一草稿、明示的缺项、官方完整 SKU 与来源一致才允许补值。
+    if (result.get('stage') != 'copy_confirmed' or report.get('stage') != 'copy_confirmed'
+            or str(report.get('product_id')) != target or report.get('blockers')
+            or result.get('platform_review_source') != 'doudian_draft_box'
+            or result.get('platform_review_status') != '待提交' or result.get('warehouse_selected') is not True
+            or sorted(r['sku'] for r in report.get('sku_rows', [])) != sorted(expected)):
+        return first
+    from .attribute_workflow import publish_attributes
+    identity = {'product_id': target, 'shop': cfg.shop,
+                'edit_url': f'https://fxg.jinritemai.com/ffa/g/create?product_id={target}'}
+    editor = _WarehouseEditor(EgoBridge(session=cfg.session))
+    try:
+        saved = publish_attributes(editor, identity, {'尺寸': size}, root=Path(cfg.jobs_root).parent)
+    except DoudianError as exc:
+        if exc.waiting or exc.code in BREAKER_ERROR_CODES:
+            raise
+        checklist['resolution_error'] = exc.code
+        return first
+    if saved.get('stage') != 'saved' or not saved.get('persisted'):
+        return first
+    # 补属性已单独提交，待下一轮只读核验，禁止立即二次提交。
+    return {'stage': 'attributes_saved', 'target_product_id': target, 'attributes': {'尺寸': size}}
 
 
 def _handle_verify_result(
@@ -446,6 +549,12 @@ def _handle_verify_result(
     stage = verify_res.get('stage')
     manual_attrs = verify_res.get('manual_attributes')
 
+    if stage == 'attributes_saved':
+        entry = _record_item(state, offer_id, stage='copied', target_product_id=target_id,
+                             attributes=verify_res['attributes'], last_error='')
+        state['daily_quotas']['copied'] += 1
+        return {'offer_id': offer_id, 'outcome': stage, 'item': entry}
+
     if manual_attrs:
         entry = _record_item(
             state,
@@ -455,7 +564,7 @@ def _handle_verify_result(
             target_product_id=target_id,
             stage='manual_attributes_required',
             missing_attributes=manual_attrs,
-            last_error='manual_attributes_required',
+            last_error=manual_attrs.get('resolution_error') or 'manual_attributes_required',
         )
         _send_feishu_alert(
             cfg,
@@ -466,12 +575,14 @@ def _handle_verify_result(
             markdown=(
                 f'- 商品：{pack.get("title")}\n'
                 f'- 1688 ID：`{offer_id}` / 抖店 ID：`{target_id}`\n'
-                f'- 处理：已停在仓库/草稿箱，未编造属性；请在妙手/抖店后台补齐必填项后处理。'
+                f'- 缺项：{[i.get("attribute") for i in manual_attrs.get("items", [])]}\n'
+                f'- SKU 尺寸参考：{manual_attrs.get("sku_size_candidate") or "无完整证据"}\n'
+                f'- 状态：{manual_attrs.get("resolution_error") or "待核实"}，保留原商品。'
             ),
         )
         return {'offer_id': offer_id, 'outcome': 'manual_attributes_required', 'item': entry}
 
-    if stage == 'verification_pending' and verification.get('blockers'):
+    if stage == 'verification_pending':
         entry = _record_item(
             state,
             offer_id,
@@ -490,6 +601,7 @@ def _handle_verify_result(
             job_id=pack.get('job_id'),
             title=pack.get('title'),
             stage='blocked',
+            target_product_id=target_id,
             last_error=verify_res.get('copy_outcome') or 'copy_failed',
         )
         return {'offer_id': offer_id, 'outcome': 'blocked', 'item': entry}
@@ -503,6 +615,16 @@ def _handle_verify_result(
             stage='unknown',
         )
         return {'offer_id': offer_id, 'outcome': 'unknown', 'item': entry}
+
+    if (stage != 'copy_confirmed' or verification.get('stage') != 'copy_confirmed'
+            or str(verification.get('product_id')) != str(target_id)
+            or verification.get('blockers') or verify_res.get('warehouse_selected') is not True
+            or verify_res.get('platform_review_status') not in ('已下架', '审核通过')
+            or (dropship_target_id and str(dropship_target_id) != str(target_id))
+            or (state['items'].get(offer_id, {}).get('target_product_id') not in (None, target_id))):
+        entry = _record_item(state, offer_id, target_product_id=target_id, stage='blocked',
+                             last_error='官方价格、商品身份或下架状态未确认，禁止提交图文')
+        return {'offer_id': offer_id, 'outcome': 'blocked', 'item': entry}
 
     prev_stage = (state.get('items') or {}).get(offer_id, {}).get('stage')
     if prev_stage not in ('copied', 'warehouse_verified'):
@@ -540,14 +662,19 @@ def _handle_verify_result(
             details=pack['details'],
         )
     except DoudianError as exc:
-        if exc.code in ('platform_validation', 'platform_rejected'):
+        if exc.code in ('platform_validation', 'platform_rejected', 'warehouse_unconfirmed', 'media_incomplete'):
+            hold = 'manual_attributes_required'
+            if '套装' in str(exc) and '单件' in str(exc):
+                hold = 'bundle_review_required'
+            elif exc.code != 'platform_validation':
+                hold = 'media_review_required'
             entry = _record_item(
                 state,
                 offer_id,
                 job_id=pack.get('job_id'),
                 title=pack.get('title'),
                 target_product_id=target_id,
-                stage='manual_attributes_required',
+                stage=hold,
                 last_error=f'{exc.code}: {exc}',
             )
             _send_feishu_alert(
@@ -562,9 +689,12 @@ def _handle_verify_result(
                     f'- 原因：`{exc.code}` — {exc}'
                 ),
             )
-            return {'offer_id': offer_id, 'outcome': 'manual_attributes_required', 'item': entry}
+            return {'offer_id': offer_id, 'outcome': hold, 'item': entry}
         raise
 
+    if pub.get('verified') is not True or pub.get('stage') != 'saved':
+        entry = _record_item(state, offer_id, stage='media_review_required', last_error='media_unverified')
+        return {'offer_id': offer_id, 'outcome': 'media_review_required', 'item': entry}
     state['daily_quotas']['media_updated'] = int(state['daily_quotas'].get('media_updated', 0)) + 1
     state['daily_quotas']['warehouse_verified'] = int(state['daily_quotas'].get('warehouse_verified', 0)) + 1
     entry = _record_item(
@@ -594,6 +724,38 @@ def _handle_verify_result(
     return {'offer_id': offer_id, 'outcome': 'warehouse_verified', 'item': entry}
 
 
+def _pending_fixes(cfg, items):
+    # 旧版把各种驳回都归到了缺属性。只读列出可复核的修订，不重置任务或覆盖商品。
+    fixes = []
+    for offer, item in items.items():
+        if item.get('stage') not in TERMINAL_OR_HOLD_STAGES - {'warehouse_verified'}:
+            continue
+        error = str(item.get('last_error') or '')
+        row = {'offer_id': offer, 'product_id': item.get('target_product_id')}
+        if '套装' in error and '单件' in error:
+            row['reason'] = 'bundle_review_required'
+            path = cfg.distribution_packs_dir / f'ali-{offer}' / 'doudian' / 'manifest.json'
+            if path.is_file():
+                manifest = read_json(path)
+                if str(manifest.get('source_offer_id')) == offer:
+                    title = _listing_title(manifest)
+                    if not validate_title(title)[1]:
+                        row['title_candidate'] = title
+        elif '尾数' in error:
+            row['reason'] = 'price_readback_required'
+        elif any(x.get('attribute') == '尺寸' for x in (item.get('missing_attributes') or {}).get('items', [])):
+            row['reason'] = 'size_review_required'
+            path = cfg.dropship_root / str(item.get('dropship_task_id')) / 'state.json'
+            if path.is_file():
+                ds = read_json(path)
+                if ds.get('target_product_id') == row['product_id'] and ds.get('source_product_id') == offer:
+                    row['size_candidate'] = _size_from_skus(ds.get('expected_skus') or {})
+        else:
+            continue
+        fixes.append(row)
+    return fixes
+
+
 def build_status(cfg: AutopilotConfig, *, busy_checker: Callable[[], bool] | None = None) -> dict[str, Any]:
     state = load_state(cfg.state_dir)
     eligible = discover_eligible_packs(cfg.distribution_packs_dir, state)
@@ -613,6 +775,7 @@ def build_status(cfg: AutopilotConfig, *, busy_checker: Callable[[], bool] | Non
         'eligible_pack_count': len(eligible),
         'eligible_offer_ids': [p['offer_id'] for p in eligible[:20]],
         'stage_counts': stage_counts,
+        'pending_fixes': _pending_fixes(cfg, items),
         'unknown_items': [k for k, v in items.items() if v.get('stage') == 'unknown'],
         'manual_attributes_items': [
             {'offer_id': k, 'product_id': v.get('target_product_id'), 'error': v.get('last_error')}
@@ -768,13 +931,7 @@ def run_tick(
             # 1) Never re-apply unknown tasks: verify read-only first.
             for offer_id, item in unknown_entries[: cfg.max_per_tick]:
                 task_id = item['dropship_task_id']
-                verify_res = run_task_fn(argparse.Namespace(
-                    task_id=task_id,
-                    apply=True,
-                    readback_only=True,
-                    data_root=str(cfg.dropship_root),
-                    session=cfg.session,
-                ))
+                verify_res = _verify_copy(cfg, task_id, run_task_fn)
                 pack = pack_by_offer.get(offer_id) or {
                     'offer_id': offer_id,
                     'job_id': item.get('job_id', f'ali-{offer_id}'),
@@ -882,13 +1039,7 @@ def run_tick(
                     save_state(cfg.state_dir, state)
                     sleep_fn(float(dropship.SETTLE_SECONDS))
 
-                verify_res = run_task_fn(argparse.Namespace(
-                    task_id=task_id,
-                    apply=True,
-                    readback_only=True,
-                    data_root=str(cfg.dropship_root),
-                    session=cfg.session,
-                ))
+                verify_res = _verify_copy(cfg, task_id, run_task_fn)
                 outcomes.append(_handle_verify_result(cfg, state, pack, verify_res, publish_media))
                 save_state(cfg.state_dir, state)
                 remaining_slots -= 1
