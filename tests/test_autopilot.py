@@ -529,6 +529,8 @@ def test_mixed_bundle_titles_use_neutral_copy_even_with_partial_pack():
                         ('宠物生日帽套装围兜猫咪狗狗公主派对装饰用品均码四季通用机织', ['红色套装', '黄色套装'])]:
         result = autopilot._listing_title({'title': title, 'sku_price_map': dict.fromkeys(skus)})
         assert '套装' not in result and '多款可选' in result
+        if '机织' in title:
+            assert '机织' in result
         assert not autopilot.validate_title(result)[1]
 
 

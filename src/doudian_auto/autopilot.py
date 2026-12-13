@@ -286,7 +286,11 @@ def _listing_title(manifest):
         specs = list(manifest.get('sku_price_map') or {})
         title = _BUNDLE.sub('', title)
         if '可选' not in title and len(specs) > 1:
-            title = _fit_title_units(title, MAX_UNITS - title_units('多款可选')) + '多款可选'
+            candidate = title + '多款可选'
+            if title_units(candidate) > MAX_UNITS:
+                candidate = candidate.replace('四季通用', '')
+            if title_units(candidate) <= MAX_UNITS:
+                title = candidate
     return _fit_title_units(title)
 
 
