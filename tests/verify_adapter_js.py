@@ -468,6 +468,18 @@ def main():
                        page=('fxg.jinritemai.com', '/ffa/g/create', f'product_id={PID}'),
                        stub=STUB_OFFICIAL))
 
+    virtual = STUB_OFFICIAL + r"""
+const holder={scrollTop:0,scrollHeight:400,clientHeight:200,contains:()=>true};
+const all=Array.from({length:4},(_,i)=>({
+ innerText:'款式'+i+YEN, closest:()=>holder, getAttribute:()=>String(i),
+ querySelectorAll:()=>[makeInput(String(i+10))],
+}));
+document.querySelectorAll=sel=>sel==='tr'?all.slice(holder.scrollTop/100,holder.scrollTop/100+2):[];
+"""
+    results.append(run('read_virtual_prices', extract(pages.read_sku_prices, {'product_id': PID}),
+                       lambda d: [r['price'] for r in d['sku_rows']] == ['10', '11', '12', '13'],
+                       page=('fxg.jinritemai.com', '/ffa/g/create', f'product_id={PID}'), stub=virtual))
+
     def check_sku_wrong_page(d):
         return d.get('status') == 'wrong_page'
 
@@ -803,6 +815,19 @@ globalThis.document = {
                        check_source,
                        page=('detail.1688.com', '/offer/965251097615.html', ''),
                        stub=STUB_SOURCE))
+
+    axes = STUB_SOURCE + r"""
+let active=0;
+const buttons=['单件','套装'].map((name,i)=>({
+ querySelector:()=>({innerText:name}),classList:{contains:()=>active===i},click:()=>{active=i},
+}));
+skuSelection.querySelectorAll=s=>s==='button.sku-filter-button'?buttons:
+ s==='.transverse-filter'?[{}]:[mkItem('均码',active?'¥10':'¥2')];
+"""
+    results.append(run('read_source_two_axes', extract(pages.read_source_skus, {'source_product_id': '965251097615'}),
+                       lambda d: d['sku_rows'] == [{'sku': '单件>均码', 'source_price': '2'},
+                                                  {'sku': '套装>均码', 'source_price': '10'}],
+                       page=('detail.1688.com', '/offer/965251097615.html', ''), stub=axes))
 
     def check_source_wrong_offer(d):
         """页面上的 offer ID 与任务指定的不一致时必须拒绝，不能读成别人的规格。"""

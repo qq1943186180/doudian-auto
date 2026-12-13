@@ -321,7 +321,14 @@ const radios=[...document.querySelectorAll('label.el-radio')]
 if(radios.length!==1)return {status:'layout_changed',reason:'shelf_radio',count:radios.length};
 const input=radios[0].querySelector('input[type=radio]');
 if(!input)return {status:'layout_changed',reason:'shelf_radio_input'};
-return {status:'ok',values,shelf_mode:input.checked?'放入仓库':'other'};
+const fields=[...document.querySelectorAll('input[name]')];
+const one=name=>{
+ const xs=fields.filter(x=>x.name===name && (x.type!=='radio'||x.checked));
+ return xs.length===1&&!xs[0].disabled ? xs[0].value : null;
+};
+const pricing_mode=Object.fromEntries(['priceDecimalType','priceDecimal','postFeePrice1688AddType',
+ 'postFeePrice1688AddPercent','freightToProvince'].map(k=>[k,one(k)]));
+return {status:'ok',values,pricing_mode,shelf_mode:input.checked?'放入仓库':'other'};
 })()""".replace('__FIELDS__', _js(list(PRICE_FIELDS)))
         return self._evaluate(code, page_name='搬家设置页')
 
@@ -411,7 +418,7 @@ return {status:ok?'ok':'readback_mismatch',values,
                 '来源 SKU 读取要求规范的 detail.1688.com/offer/<ID>.html 链接。')
         source_product_id = path_id.group(1)
 
-        code = """(()=>{
+        code = """(async()=>{
 const u=new URL(location.href);
 if(u.hostname!=='detail.1688.com'||!/^[/]offer[/][0-9]+[.]html$/.test(u.pathname))
  return {status:'wrong_page'};
@@ -422,9 +429,29 @@ if(!m||m[1]!==String(p.source_product_id))
  return {status:'wrong_page',reason:'offer_id_mismatch'};
 const sel=document.querySelector('div.module-od-sku-selection');
 if(!sel)return {status:'layout_changed',reason:'sku_selection_missing'};
+const out=[];
+const buttons=()=>[...sel.querySelectorAll('button.sku-filter-button')];
+const label=b=>b.querySelector('.label-name')?.innerText.trim();
+const names=buttons().map(label);
+const original=buttons().findIndex(b=>b.classList.contains('active'));
+if(names.length&&(original<0||names.some(n=>!n)||new Set(names).size!==names.length||
+ sel.querySelectorAll('.transverse-filter').length!==1||names.length>100))
+ return {status:'layout_changed',reason:'sku_axis_ambiguous'};
+try {
+for(const axis of (names.length?names:[''])){
+ if(axis){
+  const b=buttons().find(x=>label(x)===axis);
+  if(!b||b.disabled||location.href!==u.href)return {status:'layout_changed',reason:'sku_axis_missing'};
+  if(!b.classList.contains('active')){
+   b.click();
+   await new Promise(resolve=>setTimeout(resolve,180));
+  }
+  const active=buttons().filter(x=>x.classList.contains('active'));
+  if(active.length!==1||label(active[0])!==axis||location.href!==u.href)
+   return {status:'layout_changed',reason:'sku_axis_unsettled'};
+ }
 const items=[...sel.querySelectorAll('div.expand-view-item')];
 if(!items.length)return {status:'layout_changed',reason:'sku_item_missing'};
-const out=[];
 for(const item of items){
  const label=item.querySelector('span.item-label');
  if(!label)return {status:'layout_changed',reason:'sku_label_missing'};
@@ -436,8 +463,16 @@ for(const item of items){
  const priceText=(prices[0].innerText||'').trim();
  const pm=priceText.match(/([0-9]+(?:\\.[0-9]+)?)/);
  if(!pm)return {status:'layout_changed',reason:'sku_price_unparsable',sku:name,raw:priceText};
- out.push({sku:name,source_price:pm[1]});
+ out.push({sku:axis?axis+'>'+name:name,source_price:pm[1]});
 }
+}
+} finally {
+ if(original>=0&&location.href===u.href){
+  const b=buttons().find(x=>label(x)===names[original]);
+  if(b&&!b.classList.contains('active'))b.click();
+ }
+}
+if(new Set(out.map(x=>x.sku)).size!==out.length)return {status:'layout_changed',reason:'duplicate_source_sku'};
 return {status:'ok',source_product_id:String(p.source_product_id),
  sku_rows:out,sku_count:out.length};
 })()""".replace('__PAYLOAD__', _js({'offer_url': str(offer_url),
@@ -1005,26 +1040,39 @@ return {status:'ok',baseline_keys:[...new Set(keys)],pending_rows:srcOnly,
         「价格填写进度 100%」只证明价格都填了，证明不了行已读全，不能当完整性依据。
         完整性交给任务层 verify_target_readback 把关，读不全就停在 verification_pending。
         """
-        code = """(()=>{const u=new URL(location.href);
-if(u.hostname!=='fxg.jinritemai.com'||u.pathname!=='/ffa/g/create'||
- u.searchParams.get('product_id')!==String(__PAYLOAD__.product_id))
- return {status:'wrong_page'};
-// 用字符码点构造，避免把控制字符写进源码
-const CHARSET=new RegExp('[\\t\\r\\n]+','g'), YEN=String.fromCharCode(65509);
-const rows=[...document.querySelectorAll('tr')]
- .map(row=>({row,text:row.innerText.replace(CHARSET,' ').trim()}))
- .filter(x=>x.text.indexOf(YEN)>=0);
-const out=[];
-for(const item of rows){
- const at=item.text.indexOf(YEN);
- if(at<0)return {status:'layout_changed',reason:'sku_name_prefix'};
- const name=item.text.slice(0,at).trim();
- const inputs=[...item.row.querySelectorAll('input[placeholder=\"请输入\"]')];
- if(inputs.length!==1)
-  return {status:'layout_changed',reason:'price_input',sku:name,count:inputs.length};
- out.push({sku:name,price:inputs[0].value});
-}
-if(!out.length)return {status:'layout_changed',reason:'no_sku_rows'};
+        code = """(async()=>{
+const valid=()=>{const u=new URL(location.href);return u.hostname==='fxg.jinritemai.com' &&
+ u.pathname==='/ffa/g/create' && u.searchParams.get('product_id')===String(__PAYLOAD__.product_id);};
+if(!valid())return {status:'wrong_page'};
+const rows=()=>[...document.querySelectorAll('tr')].filter(r=>r.innerText.includes('￥'));
+const holder=rows()[0]?.closest?.('.ecom-g-table-tbody-virtual-holder');
+const initial=holder?.scrollTop;
+const pause=()=>new Promise(resolve=>setTimeout(resolve,160));
+const found=new Map();
+try {
+ if(holder&&initial){holder.scrollTop=0;await pause();}
+ for(let turn=0;turn<80;turn++){
+  if(!valid())return {status:'wrong_page'};
+  const batch=rows();
+  if(!batch.length)return {status:'layout_changed',reason:'no_sku_rows'};
+  for(const [i,row] of batch.entries()){
+   const key=holder?row.getAttribute('data-row-key'):String(i);
+   const sku=row.innerText.split('￥')[0].replace(/\\s+/g,' ').trim();
+   const inputs=[...row.querySelectorAll('input[placeholder="请输入"]')];
+   if(!key||!sku||inputs.length!==1||!inputs[0].value||(holder&&!holder.contains(row)))
+    return {status:'layout_changed',reason:'price_input',sku,count:inputs.length};
+   const price=inputs[0].value, old=found.get(key);
+   if(old&&(old.sku!==sku||old.price!==price))return {status:'layout_changed',reason:'sku_drift'};
+   found.set(key,{sku,price});
+  }
+  if(!holder||holder.scrollTop+holder.clientHeight>=holder.scrollHeight-1)break;
+  const before=holder.scrollTop;
+  holder.scrollTop+=Math.max(1,Math.floor(holder.clientHeight/2));
+  await pause();
+  if(holder.scrollTop<=before||turn===79)return {status:'layout_changed',reason:'sku_scroll_incomplete'};
+ }
+} finally {if(holder)holder.scrollTop=initial;}
+const out=[...found.values()];
 // 价格填写进度是页面上独立存在的计数：它证明每个 SKU 的价格都已填写。
 // 它不能证明行已读全（表格可能虚拟滚动），所以只作为核验的一个条件，
 // 缺它时核验层会停在 verification_pending，而不是直接判失败。
@@ -1073,6 +1121,10 @@ const stateOptions=[...document.querySelectorAll('span')]
  .map(s=>(s.innerText||'').trim())
  .filter(x=>x==='上架'||x==='下架');
 return {status:'ok',product_id:String(__PAYLOAD__.product_id),
+ warehouse_selected:(()=>{const labels=[...document.querySelectorAll('label')].filter(
+  x=>['上架','下架'].includes((x.innerText||'').trim())&&x.querySelector('input[type=radio]'));
+  return labels.length===2&&labels.filter(x=>x.innerText.trim()==='下架'&&x.querySelector('input').checked).length===1
+   &&labels.some(x=>x.innerText.trim()==='上架'&&!x.querySelector('input').checked);})(),
  sku_status_tokens:skuTokens,
  product_state_options:[...new Set(stateOptions)],
  review_status:null,

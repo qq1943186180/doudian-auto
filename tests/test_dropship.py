@@ -1080,3 +1080,27 @@ def test_check_price_formula_supports_custom_decimal_tail_and_enforces_floor():
     # Below formula price still fails even when ending in .88.
     below_floor = {'S-小型': '24.88', 'M-中型': '41.88', 'L-大型': '43.88'}
     assert _check_price_formula(below_floor, expected, formula, decimal_tail='88')['ok'] is False
+
+
+def test_legacy_tail_recheck_requires_exact_configuration_and_preserves_audit(tmp_path):
+    from doudian_auto.dropship import PRICE_FIELD_NAMES
+    job = _confirm_job(tmp_path, expected={'a': '3.5', 'b': '5'})
+    write_json(job / 'manifest.json', {'price_input': {'multiplier': '2', 'addition': '7'}})
+    values = dict.fromkeys(PRICE_FIELD_NAMES, '')
+    values.update(priceDecimalDiyValue='88', pricePercent='200', priceAdd='7')
+    original = dict(values, shelf_mode='放入仓库')
+    audit = dict(matches_target=True, after=original, target=original)
+    write_json(job / 'configuration-audit.json', audit)
+    mode = dict(priceDecimalType='priceDecimal', priceDecimal='手动设置', postFeePrice1688AddType='1',
+                postFeePrice1688AddPercent='120.00', freightToProvince='北京市')
+
+    def check(current):
+        return verify_target_readback(
+            job, product_id=LIVE_TARGET, sku_rows=[{'sku': 'a', 'price': '19.68'}, {'sku': 'b', 'price': '22.68'}],
+            sku_total_count=None, price_progress=100, review_status=None,
+            live_settings=dict(values=current, pricing_mode=mode, shelf_mode='放入仓库'))
+
+    assert check(dict(values, priceAdd='8'))['stage'] == 'verification_pending'
+    assert read_json(job / 'blocked-readback.json')['sku_rows'][0]['price'] == '19.68'
+    assert check(values)['price_check']['freight_inference']['added'] == '4.80'
+    assert read_json(job / 'configuration-audit.json') == audit

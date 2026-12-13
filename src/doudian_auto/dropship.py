@@ -532,7 +532,7 @@ def _check_spec_identity(expected, observed):
     return result
 
 
-def _check_price_formula(observed, expected, price_input, *, decimal_tail=None):
+def _check_price_formula(observed, expected, price_input, *, decimal_tail=None, pricing_mode=None):
     """验证「售价 = 源价 × 倍数 + 加价 + 统一运费」。
 
     妙手会改写规格名（实测「生物酶除臭剂【2500ml】送喷壶」→「2500ml（生物酶除臭剂）」），
@@ -557,7 +557,10 @@ def _check_price_formula(observed, expected, price_input, *, decimal_tail=None):
     except (InvalidOperation, ValueError, TypeError, AttributeError):
         return {'ok': False, 'reason': '价格公式输入或读回值不是有效金额'}
 
+    if not all(x.is_finite() for x in [factor, add, *sources, *prices]) or factor <= 0 or min(sources + prices) <= 0:
+        return {'ok': False, 'reason': '价格或倍数无效'}
     deltas = []
+    inferred = None
     for source, price in zip(sources, prices):
         base = (source * factor + add).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         deltas.append(price - base)
@@ -570,7 +573,20 @@ def _check_price_formula(observed, expected, price_input, *, decimal_tail=None):
             return {'ok': False, 'reason': f'自定义小数尾数配置无效：{tail_digits}'}
         suffix = '.' + tail_digits.ljust(2, '0')
         if not all(format(pr, '.2f').endswith(suffix) for pr in prices):
-            return {'ok': False, 'reason': f'有 SKU 售价不符合配置小数尾数 {suffix}'}
+            # 妙手先处理小数，再加运费。仅接受审计确认的模式，逐行还原同一笔运费。
+            mode = pricing_mode or {}
+            if (mode.get('priceDecimalType') != 'priceDecimal' or mode.get('priceDecimal') != '手动设置'
+                    or mode.get('postFeePrice1688AddType') != '1' or not mode.get('freightToProvince')
+                    or mode.get('postFeePrice1688AddPercent') not in ('120', '120.00')
+                    or len(prices) < 2):
+                return {'ok': False, 'reason': f'有 SKU 售价不符合配置小数尾数 {suffix}，缺少运费核对依据'}
+            offsets = {pr - int(pr - delta) - Decimal(suffix) for pr, delta in zip(prices, deltas)}
+            fee = min(offsets)
+            freight = fee / Decimal('1.2')
+            if len(offsets) != 1 or fee <= 0 or freight != freight.quantize(Decimal('0.01')):
+                return {'ok': False, 'reason': '各 SKU 尾数处理后无法还原同一笔分币精度的来源运费'}
+            inferred = {'destination': mode['freightToProvince'], 'rate': '1.20',
+                        'source_fee_inferred': format(freight, '.2f'), 'added': format(fee, '.2f')}
         max_spread = Decimal('0.99')
     spread = max(deltas) - min(deltas)
     if spread > max_spread:
@@ -581,6 +597,7 @@ def _check_price_formula(observed, expected, price_input, *, decimal_tail=None):
         'formula': f'{factor} × 源价 + {add}',
         'shipping_delta': format(deltas[0], '.2f'),
         'decimal_tail': tail_digits or None,
+        'freight_inference': inferred,
         'pairs': [{'source_price': format(s, '.2f'),
                    'formula_price': format((s * factor + add).quantize(
                        Decimal('0.01'), rounding=ROUND_HALF_UP), '.2f'),
@@ -591,7 +608,7 @@ def _check_price_formula(observed, expected, price_input, *, decimal_tail=None):
 
 def verify_target_readback(job, *, product_id, sku_rows,
                            sku_total_count, price_progress, review_status,
-                           platform_review_status=None, platform_review_source=None):
+                           platform_review_status=None, platform_review_source=None, live_settings=None):
     """确认复制动作的结果，只声明能被证据证明的事。
 
     终态叫 ``copy_confirmed`` 而不是 ``verified``：官方编辑页**结构上**没有
@@ -603,7 +620,7 @@ def verify_target_readback(job, *, product_id, sku_rows,
     能自动证明的三件事：
     1. 商品 ID 与复制历史一致；
     2. 官方页能打开、读到 SKU 行、价格填写进度 100%；
-    3. 价格符合任务公式（所有 SKU 的运费差额一致且非负）。
+    3. 价格符合任务公式，尾数及加运费顺序按已核对的配置处理。
 
     拿不到的证据一律进 ``unverified_aspects``，如实交人工，不假装已验证。
 
@@ -637,15 +654,29 @@ def verify_target_readback(job, *, product_id, sku_rows,
     manifest = read_json(manifest_path) if manifest_path.is_file() else {}
     audit_path = job / 'configuration-audit.json'
     decimal_tail = None
+    pricing_mode = None
     if audit_path.is_file():
         try:
             audit = read_json(audit_path)
-            if isinstance(audit, dict):
-                decimal_tail = (audit.get('after') or {}).get('priceDecimalDiyValue')
-        except (OSError, ValueError):
-            pass
+            if (not isinstance(audit, dict) or not isinstance(audit.get('after'), dict)
+                    or audit.get('matches_target') is not True or audit.get('target') != audit['after']):
+                raise DoudianError('dropship_config_invalid', '原价格配置审计未通过，不能核验。')
+            after = audit['after']
+            decimal_tail = after.get('priceDecimalDiyValue')
+            pricing_mode = after.get('pricing_mode')
+            if live_settings and 'pricing_mode' not in after:
+                # 旧版审计未记录运费单选项，保持原件不变。只有全部已有字段一致才能参考现值。
+                current = dict(live_settings.get('values') or {}, shelf_mode=live_settings.get('shelf_mode'))
+                if (set(PRICE_FIELD_NAMES) <= current.keys() and current == after
+                        and current['shelf_mode'] == '放入仓库'):
+                    pricing_mode = live_settings.get('pricing_mode')
+        except (OSError, ValueError) as exc:
+            raise DoudianError('dropship_config_invalid', '无法读取原配置审计。') from exc
+    elif state.get('configuration_audit'):
+        raise DoudianError('dropship_config_invalid', '缺少原配置审计。')
     price_check = _check_price_formula(
-        observed, expected, manifest.get('price_input') or {}, decimal_tail=decimal_tail)
+        observed, expected, manifest.get('price_input') or {}, decimal_tail=decimal_tail,
+        pricing_mode=pricing_mode)
 
     verified_aspects = [
         '复制历史里出现本来源的新行，商品 ID 与官方页一致',
@@ -657,8 +688,14 @@ def verify_target_readback(job, *, product_id, sku_rows,
     if not expected:
         blockers.append('缺少复制时记录的预期 SKU 集合')
     if price_check.get('ok'):
-        verified_aspects.append(
-            '价格符合任务公式，各 SKU 运费差额一致（' + price_check['shipping_delta'] + '）')
+        if price_check.get('freight_inference'):
+            verified_aspects.append('各 SKU 均符合先处理尾数再加相同运费的公式')
+            unverified_aspects.append('来源运费为公式反推值，未独立取得物流报价')
+            if live_settings:
+                price_check['live_pricing_mode'] = pricing_mode
+                unverified_aspects.append('运费模式为当前复查值，旧审计未记录历史模式')
+        else:
+            verified_aspects.append('价格符合任务公式，首行差额为 ' + price_check['shipping_delta'])
     else:
         blockers.append('价格公式核对未通过：' + price_check.get('reason', ''))
     if price_progress != 100:
@@ -701,6 +738,9 @@ def verify_target_readback(job, *, product_id, sku_rows,
                      sku_total_count=sku_total_count,
                      last_error='readback_blockers', updated_at=time.time())
         write_json(state_path, state)
+        write_json(job / 'blocked-readback.json', {
+            'product_id': str(product_id), 'sku_rows': sku_rows, 'price_check': price_check,
+            'blockers': blockers, 'observed_at': state['updated_at']})
         return {
             'stage': 'verification_pending',
             'sku_rows_observed': len(sku_rows),
@@ -844,6 +884,9 @@ def _stage_settings(args, job, state, manifest, pages):
     after = pages.read_settings()
     persisted = dict(after.get('values') or {})
     persisted['shelf_mode'] = after.get('shelf_mode')
+    if before.get('pricing_mode') or after.get('pricing_mode'):
+        target['pricing_mode'] = before.get('pricing_mode')
+        persisted['pricing_mode'] = after.get('pricing_mode')
 
     audit = record_verified_configuration(job, before=before.get('values') or {},
                                           target=target, persisted_after=persisted)
@@ -1052,6 +1095,16 @@ def _readback_only(args, job, state, manifest):
                               '清单见 manual-attributes.json。')
         return result
 
+    live_settings = None
+    if state.get('configuration_audit') and (job / 'configuration-audit.json').is_file():
+        audit = read_json(job / 'configuration-audit.json')
+        if 'pricing_mode' not in (audit.get('after') or {}):
+            from .dropship_pages import SETTING_PATH
+            pages.navigate_miaoshou(SETTING_PATH)
+            time.sleep(SETTLE_SECONDS)
+            _require_shop_session(pages, page_name='搬家设置页')
+            live_settings = pages.read_settings()
+
     # 已有目标商品 ID：读官方页 SKU 与审核状态，原样报告
     pages.navigate_official(target_id)
     # 编辑页是重前端页面：导航返回后 DOM 还没渲染出 SKU 表，
@@ -1068,6 +1121,7 @@ def _readback_only(args, job, state, manifest):
     result['review_status'] = review.get('review_status')
     result['review_status_reason'] = review.get('review_status_reason')
     result['sku_status_tokens'] = review.get('sku_status_tokens')
+    result['warehouse_selected'] = review.get('warehouse_selected')
 
     # 审核状态的权威来源：抖店商品管理页 / 草稿箱（两页互斥）。
     # 编辑页结构上读不到审核状态，但不代表读不到——之前那句
@@ -1084,7 +1138,7 @@ def _readback_only(args, job, state, manifest):
         price_progress=skus.get('price_progress'),
         review_status=review.get('review_status'),
         platform_review_status=platform_review.get('platform_state'),
-        platform_review_source=platform_review.get('source'))
+        platform_review_source=platform_review.get('source'), live_settings=live_settings)
     result['verification'] = verification
     result['stage'] = verification.get('stage', state.get('stage'))
     result['next'] = ('已按页面证据确认复制结果；官方编辑页拿不到的证据'
