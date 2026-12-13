@@ -586,3 +586,132 @@ def test_size_requires_every_sku_and_down_shelf_draft(tmp_path, monkeypatch):
         result = autopilot._verify_copy(cfg, 'test', lambda args: next(results))
         assert result['stage'] == ('attributes_saved' if down and rows == names else 'copied')
     assert writes == [{'尺寸': '围巾1cm宽20cm长，帽子带球3.5cm*5cm高'}]
+
+
+def test_review_pending_and_missing_pack_do_not_permanently_block(tmp_path):
+    cfg = autopilot.AutopilotConfig(state_dir=tmp_path, dropship_root=tmp_path, jobs_root=tmp_path / 'jobs')
+    pack = dict(offer_id='123', title='宠物围巾猫咪狗狗可爱装饰多款可选', mains=[], details=[])
+    state = autopilot._default_state()
+    pending = autopilot._handle_verify_result(
+        cfg, state, pack,
+        dict(_confirmed('456'), platform_review_status='审核中'),
+        lambda **kw: (_ for _ in ()).throw(AssertionError('审核中不能提交图文')),
+    )
+    assert pending['outcome'] == 'review_pending'
+    assert state['items']['123']['stage'] == 'copied'
+
+    # Recovery with missing pack assets should park cleanly via _default_media_publisher error path.
+    missing = autopilot._handle_verify_result(
+        cfg, state, pack, _confirmed('456'), autopilot._default_media_publisher,
+    )
+    assert missing['outcome'] == 'media_review_required'
+    assert state['items']['123']['last_error'].startswith('distribution_pack_missing:')
+
+
+def test_unknown_stale_timeout_parks_without_reapplying(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    dropship_root = tmp_path / 'dropship'
+    _make_pack(packs, '6001')
+    ds_dir = dropship_root / 'dropship-6001-0123456789abcdef'
+    ds_dir.mkdir(parents=True)
+    autopilot.write_json(ds_dir / 'state.json', {'stage': 'unknown', 'copy_intent_at': 1.0})
+    state_dir.mkdir(parents=True)
+    autopilot.write_json(state_dir / 'state.json', {
+        'items': {
+            '6001': {
+                'source_offer_id': '6001',
+                'job_id': 'ali-6001',
+                'dropship_task_id': 'dropship-6001-0123456789abcdef',
+                'stage': 'unknown',
+            }
+        }
+    })
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        dropship_root=dropship_root,
+        jobs_root=tmp_path / 'jobs',
+        distribution_packs_dir=packs,
+        skip_refresh_packs=True,
+        unknown_max_age_hours=1.0,
+    )
+    res = autopilot.run_tick(
+        cfg,
+        busy_checker=lambda: False,
+        session_probe=lambda _s: {'login_required': False, 'channel': 'miaoshou'},
+        session_cleanup=lambda _s: None,
+        run_task_fn=lambda args: {'task_id': args.task_id, 'stage': 'unknown'},
+    )
+    assert res['outcomes'][0]['outcome'] == 'unknown_stale_review'
+    assert autopilot.load_state(state_dir)['items']['6001']['stage'] == 'unknown_stale_review'
+
+
+def test_warehouse_audit_gaps_and_enriched_pending_fixes(tmp_path):
+    packs = tmp_path / 'packs'
+    state_dir = tmp_path / 'state'
+    dropship_root = tmp_path / 'dropship'
+    jobs_root = tmp_path / 'jobs'
+    manifest_path = _make_pack(packs, '8318')
+    m = json.loads(manifest_path.read_text(encoding='utf-8'))
+    m['sku_price_map'] = {'红帽': {'purchase_price': 1.0}, '红套装': {'purchase_price': 4.0}}
+    manifest_path.write_text(json.dumps(m, ensure_ascii=False), encoding='utf-8')
+
+    media_editing = jobs_root / '111-hash'
+    media_editing.mkdir(parents=True)
+    autopilot.write_json(media_editing / 'state.json', {'stage': 'editing'})
+
+    media_uploaded = jobs_root / '222-hash'
+    media_uploaded.mkdir(parents=True)
+    autopilot.write_json(media_uploaded / 'manifest.json', {'product_id': '222'})
+    autopilot.write_json(media_uploaded / 'state.json', {'stage': 'uploaded'})
+
+    ds_verified = dropship_root / 'dropship-1036-abcd'
+    ds_verified.mkdir(parents=True)
+    autopilot.write_json(ds_verified / 'state.json', {'stage': 'copied', 'target_product_id': '111'})
+
+    ds_bundle = dropship_root / 'dropship-8318-abcd'
+    ds_bundle.mkdir(parents=True)
+    autopilot.write_json(ds_bundle / 'state.json', {
+        'stage': 'copied', 'target_product_id': '222', 'expected_skus': {'均码': '1'},
+    })
+
+    state_dir.mkdir(parents=True)
+    autopilot.write_json(state_dir / 'state.json', {
+        'items': {
+            '1036': {
+                'source_offer_id': '1036',
+                'dropship_task_id': 'dropship-1036-abcd',
+                'target_product_id': '111',
+                'media_job_dir': str(media_editing),
+                'stage': 'warehouse_verified',
+            },
+            '8318': {
+                'source_offer_id': '8318',
+                'dropship_task_id': 'dropship-8318-abcd',
+                'target_product_id': '222',
+                'stage': 'bundle_review_required',
+                'last_error': 'platform_validation: 宣传套装商品但最低价sku为单件',
+            },
+        }
+    })
+    cfg = autopilot.AutopilotConfig(
+        state_dir=state_dir,
+        dropship_root=dropship_root,
+        jobs_root=jobs_root,
+        distribution_packs_dir=packs,
+    )
+    status = autopilot.build_status(cfg, busy_checker=lambda: False)
+    assert status['warehouse_audit_gaps'] == [{
+        'offer_id': '1036', 'product_id': '111', 'media_stage': 'editing',
+        'gaps': ['media_not_saved', 'price_readback_missing'],
+    }]
+    fix = status['pending_fixes'][0]
+    assert fix['expected_skus_incomplete'] is True
+    assert fix['needs_image_or_sku_action'] is True
+    assert fix['blocking_media_jobs'] == [{'job': '222-hash', 'stage': 'uploaded'}]
+    assert fix['bundle_sku_risk'] is not None
+
+
+def test_expanded_bundle_title_variants():
+    assert '两件装' not in autopilot._listing_title({'title': '宠物生日礼盒两件装猫咪狗狗帽子围兜', 'sku_price_map': {'a': 1, 'b': 2}})
+    assert '组合' not in autopilot._listing_title({'title': '宠物生日装扮围兜+帽子组合猫咪狗狗派对', 'sku_price_map': {'a': 1, 'b': 2}})

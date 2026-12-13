@@ -1104,3 +1104,73 @@ def test_legacy_tail_recheck_requires_exact_configuration_and_preserves_audit(tm
     assert read_json(job / 'blocked-readback.json')['sku_rows'][0]['price'] == '19.68'
     assert check(values)['price_check']['freight_inference']['added'] == '4.80'
     assert read_json(job / 'configuration-audit.json') == audit
+
+
+def test_price_formula_blocks_absurd_freight_swaps_and_disabled_tail():
+    from doudian_auto.dropship import _check_price_formula
+    expected = {'a': '3.50', 'b': '4.50'}
+    formula = {'multiplier': '2', 'addition': '7'}
+    mode = dict(priceDecimalType='priceDecimal', priceDecimal='手动设置', postFeePrice1688AddType='1',
+                postFeePrice1688AddPercent='120.00', freightToProvince='北京市')
+
+    # Reject absurd +120.60 or +100.00 even when ending in .88.
+    assert _check_price_formula({'a': '135.48', 'b': '137.48'}, expected, formula,
+                                decimal_tail='88', pricing_mode=mode)['ok'] is False
+    assert _check_price_formula({'a': '114.88', 'b': '116.88'}, expected, formula,
+                                decimal_tail='88', pricing_mode=mode)['ok'] is False
+    # Reject positive shipping fee ending in .88 when freight addition is disabled.
+    assert _check_price_formula({'a': '20.88', 'b': '22.88'}, expected, formula,
+                                decimal_tail='88', pricing_mode=dict(mode, postFeePrice1688AddType='0'))['ok'] is False
+    # Reject .99 tail spread when priceDecimalType is not 'priceDecimal'.
+    disabled_tail = dict(mode, priceDecimalType='none', priceDecimal='不处理', postFeePrice1688AddType='0')
+    assert _check_price_formula({'a': '13.88', 'b': '16.88'}, {'a': '3.50', 'b': '4.99'}, formula,
+                                decimal_tail='88', pricing_mode=disabled_tail)['ok'] is False
+    # Accept non-0.05-multiple freight (4.51 * 1.2 = 5.412 -> 5.41), single SKU, and free-shipping .88 truncation.
+    ok_451 = _check_price_formula({'a': '20.29', 'b': '22.29'}, expected, formula, decimal_tail='88', pricing_mode=mode)
+    assert ok_451['ok'] is True and ok_451['freight_inference']['source_fee_inferred'] == '4.51'
+    ok_single = _check_price_formula({'a': '19.68'}, {'a': '3.50'}, formula, decimal_tail='88', pricing_mode=mode)
+    assert ok_single['ok'] is True and ok_single['freight_inference']['source_fee_inferred'] == '4.00'
+    ok_free = _check_price_formula({'a': '14.88', 'b': '16.88'}, {'a': '3.99', 'b': '4.99'}, formula,
+                                   decimal_tail='88', pricing_mode=mode)
+    assert ok_free['ok'] is True
+    # Catch SKU price swap when exact SKU names match.
+    assert _check_price_formula({'a': '16.88', 'b': '14.88'}, {'a': '3.50', 'b': '4.50'}, formula,
+                                decimal_tail='88', pricing_mode=mode)['ok'] is False
+
+
+def test_readback_only_reloads_manual_attributes_checklist_for_draft(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import doudian_auto.dropship as ds
+    import doudian_auto.dropship_pages as dp
+    import doudian_auto.ego_bridge as eb
+
+    job = _confirm_job(tmp_path, expected={'红色围巾': '0.6'})
+    write_json(job / 'manifest.json', {'source_product_id': '792423997246', 'price_input': {'multiplier': '2', 'addition': '7'}})
+    write_json(job / 'manual-attributes.json', {'target_product_id': LIVE_TARGET, 'missing_count': 1, 'items': [{'attribute': '尺寸'}]})
+
+    class Pages:
+        def __init__(self, _bridge):
+            pass
+
+        def check_session(self):
+            return {'login_required': False}
+
+        def navigate_official(self, _pid):
+            pass
+
+        def read_sku_prices(self, **_kw):
+            return {'sku_rows': [{'sku': '红色围巾', 'price': '8.20'}], 'sku_total_count': None, 'price_progress': 100}
+
+        def read_review_status(self, **_kw):
+            return {'review_status': None, 'warehouse_selected': True}
+
+        def read_target_review_status(self, _pid):
+            return {'source': 'doudian_draft_box', 'platform_state': '待提交', 'row_text': ''}
+
+    monkeypatch.setattr(dp, 'DropshipPages', Pages)
+    monkeypatch.setattr(eb, 'EgoBridge', lambda **_kw: SimpleNamespace(require_ready=lambda: None))
+    monkeypatch.setattr(ds.time, 'sleep', lambda _sec: None)
+    out = ds._readback_only(SimpleNamespace(task_id='test', session='s'), job,
+                            read_json(job / 'state.json'), read_json(job / 'manifest.json'))
+    assert out['stage'] == 'copy_confirmed'
+    assert out['manual_attributes']['missing_count'] == 1

@@ -22,6 +22,7 @@ from .jobs import DATA_ROOT, Lock, read_json, write_json
 
 # 页面跳转后需要等待渲染完成再读，否则读到的是上一页的残留。
 SETTLE_SECONDS = 12
+MAX_REASONABLE_SOURCE_FREIGHT = Decimal('15.00')
 
 # 铺货结果只有三种终态：明确成功、明确失败、未知。未知不是失败，也不许当成成功。
 COPY_OUTCOMES = ('copied', 'failed', 'unknown')
@@ -532,17 +533,17 @@ def _check_spec_identity(expected, observed):
     return result
 
 
-def _check_price_formula(observed, expected, price_input, *, decimal_tail=None, pricing_mode=None):
+def _check_price_formula(observed, expected, price_input, *, decimal_tail=None, pricing_mode=None,
+                         max_freight=MAX_REASONABLE_SOURCE_FREIGHT):
     """验证「售价 = 源价 × 倍数 + 加价 + 统一运费」。
 
     妙手会改写规格名（实测「生物酶除臭剂【2500ml】送喷壶」→「2500ml（生物酶除臭剂）」），
-    所以按名字匹配不可靠。改用价格排序做位置对应：源价与售价都单调，
-    最小的源价对应最小的售价。
+    所以规格名不同时按价格排序做位置对应；若官方规格名与来源完全一致，则按键逐一核对，
+    防止 SKU 之间发生串价。
 
-    真正的证据不是「售价等于某个数」，而是**所有 SKU 的差额相同且非负**——
-    那个共同差额就是运费。两次真实铺货都得到 3.48，说明公式确实被执行了；
-    当搬家配置启用了自定义小数尾数（如 priceDecimalDiyValue="88"）且各 SKU 售价均以该尾数结尾时，
-    尾数取整会在各 SKU 间引入最多 0.99 元差额（仍严格要求每项售价 ≥ 公式价）。
+    启用自定义小数尾数（如 ``88``）时，妙手先将公式价小数部分设为尾数再加统一运费：
+    不仅校验每行高于尾数公式价且尾数加价一致，还严格限制反推来源运费不超过合理上限，
+    避免整元错价或高额错价被当成合理运费放行。
     """
     if not expected or not observed:
         return {'ok': False, 'reason': '缺少预期或读回的 SKU 价格，无法核对公式'}
@@ -552,42 +553,76 @@ def _check_price_formula(observed, expected, price_input, *, decimal_tail=None, 
     try:
         factor = Decimal(str(price_input.get('multiplier')))
         add = Decimal(str(price_input.get('addition')))
-        sources = sorted(Decimal(str(v)) for v in expected.values())
-        prices = sorted(Decimal(str(v)) for v in observed.values())
+        if set(expected) == set(observed):
+            keys = sorted(expected)
+            sources = [Decimal(str(expected[k])) for k in keys]
+            prices = [Decimal(str(observed[k])) for k in keys]
+        else:
+            sources = sorted(Decimal(str(v)) for v in expected.values())
+            prices = sorted(Decimal(str(v)) for v in observed.values())
     except (InvalidOperation, ValueError, TypeError, AttributeError):
         return {'ok': False, 'reason': '价格公式输入或读回值不是有效金额'}
 
     if not all(x.is_finite() for x in [factor, add, *sources, *prices]) or factor <= 0 or min(sources + prices) <= 0:
         return {'ok': False, 'reason': '价格或倍数无效'}
-    deltas = []
-    inferred = None
-    for source, price in zip(sources, prices):
-        base = (source * factor + add).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        deltas.append(price - base)
-    if any(d < 0 for d in deltas):
-        return {'ok': False, 'reason': '有 SKU 售价低于任务公式价'}
+    bases = [(source * factor + add).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) for source in sources]
+    deltas = [price - base for base, price in zip(bases, prices)]
     tail_digits = str(decimal_tail or '').strip()
+    if pricing_mode is not None and (
+            pricing_mode.get('priceDecimalType') != 'priceDecimal'
+            or pricing_mode.get('priceDecimal') != '手动设置'):
+        tail_digits = ''
+    inferred = None
     max_spread = Decimal('0.01')
     if tail_digits:
         if not tail_digits.isdigit() or len(tail_digits) > 2:
             return {'ok': False, 'reason': f'自定义小数尾数配置无效：{tail_digits}'}
         suffix = '.' + tail_digits.ljust(2, '0')
-        if not all(format(pr, '.2f').endswith(suffix) for pr in prices):
-            # 妙手先处理小数，再加运费。仅接受审计确认的模式，逐行还原同一笔运费。
+        tail_dec = Decimal(suffix)
+        tailed_bases = [Decimal(int(base)) + tail_dec for base in bases]
+        offsets = [price - tb for tb, price in zip(tailed_bases, prices)]
+        if any(o < 0 for o in offsets):
+            return {'ok': False, 'reason': '有 SKU 售价低于尾数处理后的任务公式价'}
+        if len(set(offsets)) != 1:
+            return {'ok': False, 'reason': '各 SKU 尾数处理后的运费加价不一致'}
+        fee = offsets[0]
+        rate_str = (pricing_mode or {}).get('postFeePrice1688AddPercent')
+        rate = (Decimal(str(rate_str)) / Decimal('100')) if rate_str in ('120', '120.00') else Decimal('1.2')
+        freight_cap = Decimal(str(max_freight))
+        max_added = (freight_cap * rate).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        if fee > max_added:
+            return {'ok': False,
+                    'reason': f'推算运费加价 {format(fee, ".2f")} 超出合理上限 {format(max_added, ".2f")}'}
+        ends_with_tail = all(format(pr, '.2f').endswith(suffix) for pr in prices)
+        if not ends_with_tail:
+            # 妙手先处理小数，再加运费。仅接受审计确认的模式，逐行还原同一笔合理运费。
             mode = pricing_mode or {}
             if (mode.get('priceDecimalType') != 'priceDecimal' or mode.get('priceDecimal') != '手动设置'
                     or mode.get('postFeePrice1688AddType') != '1' or not mode.get('freightToProvince')
-                    or mode.get('postFeePrice1688AddPercent') not in ('120', '120.00')
-                    or len(prices) < 2):
+                    or mode.get('postFeePrice1688AddPercent') not in ('120', '120.00')):
                 return {'ok': False, 'reason': f'有 SKU 售价不符合配置小数尾数 {suffix}，缺少运费核对依据'}
-            offsets = {pr - int(pr - delta) - Decimal(suffix) for pr, delta in zip(prices, deltas)}
-            fee = min(offsets)
-            freight = fee / Decimal('1.2')
-            if len(offsets) != 1 or fee <= 0 or freight != freight.quantize(Decimal('0.01')):
-                return {'ok': False, 'reason': '各 SKU 尾数处理后无法还原同一笔分币精度的来源运费'}
-            inferred = {'destination': mode['freightToProvince'], 'rate': '1.20',
-                        'source_fee_inferred': format(freight, '.2f'), 'added': format(fee, '.2f')}
+            freight_est = (fee / rate).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            matched_freight = None
+            for step in (Decimal('0'), Decimal('-0.01'), Decimal('0.01')):
+                cand = freight_est + step
+                if cand > 0 and (cand * rate).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) == fee:
+                    matched_freight = cand
+                    break
+            if matched_freight is None or fee <= 0 or matched_freight > freight_cap:
+                return {'ok': False, 'reason': '各 SKU 尾数处理后无法还原合理分币精度的来源运费'}
+            inferred = {'destination': mode['freightToProvince'], 'rate': format(rate, '.2f'),
+                        'source_fee_inferred': format(matched_freight, '.2f'), 'added': format(fee, '.2f')}
+        elif pricing_mode is not None and fee > 0:
+            if pricing_mode.get('postFeePrice1688AddType') != '1':
+                return {'ok': False, 'reason': '售价高于公式价但妙手运费加价模式未启用'}
+            if pricing_mode.get('postFeePrice1688AddPercent') in ('120', '120.00') and pricing_mode.get('freightToProvince'):
+                freight_est = (fee / rate).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                if freight_est <= freight_cap:
+                    inferred = {'destination': pricing_mode['freightToProvince'], 'rate': format(rate, '.2f'),
+                                'source_fee_inferred': format(freight_est, '.2f'), 'added': format(fee, '.2f')}
         max_spread = Decimal('0.99')
+    elif any(d < 0 for d in deltas):
+        return {'ok': False, 'reason': '有 SKU 售价低于任务公式价'}
     spread = max(deltas) - min(deltas)
     if spread > max_spread:
         return {'ok': False,
@@ -599,10 +634,9 @@ def _check_price_formula(observed, expected, price_input, *, decimal_tail=None, 
         'decimal_tail': tail_digits or None,
         'freight_inference': inferred,
         'pairs': [{'source_price': format(s, '.2f'),
-                   'formula_price': format((s * factor + add).quantize(
-                       Decimal('0.01'), rounding=ROUND_HALF_UP), '.2f'),
+                   'formula_price': format(b, '.2f'),
                    'shop_price': format(pr, '.2f')}
-                  for s, pr in zip(sources, prices)],
+                  for s, b, pr in zip(sources, bases, prices)],
     }
 
 
@@ -887,6 +921,13 @@ def _stage_settings(args, job, state, manifest, pages):
     if before.get('pricing_mode') or after.get('pricing_mode'):
         target['pricing_mode'] = before.get('pricing_mode')
         persisted['pricing_mode'] = after.get('pricing_mode')
+        pm = after.get('pricing_mode') or {}
+        if persisted.get('priceDecimalDiyValue') and (
+                pm.get('priceDecimalType') != 'priceDecimal' or pm.get('priceDecimal') != '手动设置'):
+            raise DoudianError('dropship_config_invalid', '搬家设置页自定义小数尾数未处于手动设置模式，停止铺货。')
+        if pm.get('postFeePrice1688AddType') == '1' and (
+                not pm.get('freightToProvince') or pm.get('postFeePrice1688AddPercent') not in ('120', '120.00')):
+            raise DoudianError('dropship_config_invalid', '搬家设置页1688运费加价配置异常，停止铺货。')
 
     audit = record_verified_configuration(job, before=before.get('values') or {},
                                           target=target, persisted_after=persisted)
@@ -1141,6 +1182,16 @@ def _readback_only(args, job, state, manifest):
         platform_review_source=platform_review.get('source'), live_settings=live_settings)
     result['verification'] = verification
     result['stage'] = verification.get('stage', state.get('stage'))
+    if (platform_review.get('source') == 'doudian_draft_box'
+            and platform_review.get('platform_state') == '待提交'
+            and (job / 'manual-attributes.json').is_file()):
+        try:
+            manual_attrs = read_json(job / 'manual-attributes.json')
+            if (isinstance(manual_attrs, dict)
+                    and str(manual_attrs.get('target_product_id') or '') == str(target_id)):
+                result['manual_attributes'] = manual_attrs
+        except (OSError, ValueError):
+            pass
     result['next'] = ('已按页面证据确认复制结果；官方编辑页拿不到的证据'
                       '列在 unverified_aspects 中，交人工确认。')
     return result

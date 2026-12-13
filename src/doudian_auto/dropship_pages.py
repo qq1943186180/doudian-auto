@@ -430,21 +430,49 @@ if(!m||m[1]!==String(p.source_product_id))
 const sel=document.querySelector('div.module-od-sku-selection');
 if(!sel)return {status:'layout_changed',reason:'sku_selection_missing'};
 const out=[];
+const disabledAxes=[];
 const buttons=()=>[...sel.querySelectorAll('button.sku-filter-button')];
 const label=b=>b.querySelector('.label-name')?.innerText.trim();
+const expandBtns=[...sel.querySelectorAll('button,a,span,div')].filter(
+ e=>/^(展开更多|展开全部|查看更多)$/.test((e.innerText||'').trim()));
+if(expandBtns.length===1&&typeof expandBtns[0].click==='function'){
+ expandBtns[0].click();
+ await new Promise(resolve=>setTimeout(resolve,200));
+}
 const names=buttons().map(label);
 const original=buttons().findIndex(b=>b.classList.contains('active'));
 if(names.length&&(original<0||names.some(n=>!n)||new Set(names).size!==names.length||
  sel.querySelectorAll('.transverse-filter').length!==1||names.length>100))
  return {status:'layout_changed',reason:'sku_axis_ambiguous'};
+const itemSig=items=>items.map(item=>{
+ const lb=item.querySelector('span.item-label');
+ const pr=item.querySelectorAll('span.item-price-stock')[0];
+ return ((lb?(lb.getAttribute('title')||lb.innerText||''):'')+'|'+(pr?(pr.innerText||''):'')).trim();
+}).join('\\n');
 try {
 for(const axis of (names.length?names:[''])){
  if(axis){
   const b=buttons().find(x=>label(x)===axis);
-  if(!b||b.disabled||location.href!==u.href)return {status:'layout_changed',reason:'sku_axis_missing'};
+  if(!b||location.href!==u.href)return {status:'layout_changed',reason:'sku_axis_missing'};
+  if(b.disabled){disabledAxes.push(axis);continue;}
   if(!b.classList.contains('active')){
+   const prevItems=[...sel.querySelectorAll('div.expand-view-item')];
+   const prevFirst=prevItems[0]||null;
+   const prevSig=itemSig(prevItems);
    b.click();
-   await new Promise(resolve=>setTimeout(resolve,180));
+   let elapsed=0, lastSig='', sameSig=0;
+   for(let poll=0;poll<10;poll++){
+    const step=poll===0?120:100;
+    await new Promise(resolve=>setTimeout(resolve,step));
+    elapsed+=step;
+    const act=buttons().filter(x=>x.classList.contains('active'));
+    if(act.length!==1||label(act[0])!==axis||location.href!==u.href)continue;
+    const curItems=[...sel.querySelectorAll('div.expand-view-item')];
+    if(!curItems.length)continue;
+    const curSig=itemSig(curItems);
+    if(curSig===lastSig)sameSig++;else {lastSig=curSig;sameSig=1;}
+    if((curItems[0]!==prevFirst||curSig!==prevSig)||(sameSig>=2&&elapsed>=300))break;
+   }
   }
   const active=buttons().filter(x=>x.classList.contains('active'));
   if(active.length!==1||label(active[0])!==axis||location.href!==u.href)
@@ -472,9 +500,10 @@ for(const item of items){
   if(b&&!b.classList.contains('active'))b.click();
  }
 }
+if(!out.length)return {status:'layout_changed',reason:'sku_item_missing'};
 if(new Set(out.map(x=>x.sku)).size!==out.length)return {status:'layout_changed',reason:'duplicate_source_sku'};
 return {status:'ok',source_product_id:String(p.source_product_id),
- sku_rows:out,sku_count:out.length};
+ sku_rows:out,sku_count:out.length,disabled_axes:disabledAxes};
 })()""".replace('__PAYLOAD__', _js({'offer_url': str(offer_url),
                                    'source_product_id': source_product_id}))
         return self._evaluate(code, page_name='1688来源商品页')
@@ -1044,32 +1073,49 @@ return {status:'ok',baseline_keys:[...new Set(keys)],pending_rows:srcOnly,
 const valid=()=>{const u=new URL(location.href);return u.hostname==='fxg.jinritemai.com' &&
  u.pathname==='/ffa/g/create' && u.searchParams.get('product_id')===String(__PAYLOAD__.product_id);};
 if(!valid())return {status:'wrong_page'};
-const rows=()=>[...document.querySelectorAll('tr')].filter(r=>r.innerText.includes('￥'));
+const sec=document.querySelectorAll('#goodsEditScrollContainer-价格库存');
+const scope=sec.length===1?sec[0]:document;
+const rows=()=>[...scope.querySelectorAll('tr')].filter(r=>r.innerText.includes('￥'));
 const holder=rows()[0]?.closest?.('.ecom-g-table-tbody-virtual-holder');
 const initial=holder?.scrollTop;
-const pause=()=>new Promise(resolve=>setTimeout(resolve,160));
+const pause=()=>new Promise(resolve=>setTimeout(resolve,220));
 const found=new Map();
+const collectBatch=batch=>{
+ for(const [i,row] of batch.entries()){
+  const key=holder?row.getAttribute('data-row-key'):String(i);
+  const sku=row.innerText.split('￥')[0].replace(/\\s+/g,' ').trim();
+  const inputs=[...row.querySelectorAll('input[placeholder="请输入"]')];
+  if(!key||!sku||inputs.length!==1||!inputs[0].value||(holder&&!holder.contains(row)))
+   return {status:'layout_changed',reason:'price_input',sku,count:inputs.length};
+  const price=inputs[0].value, old=found.get(key);
+  if(old&&(old.sku!==sku||old.price!==price))return {status:'layout_changed',reason:'sku_drift'};
+  found.set(key,{sku,price});
+ }
+ return null;
+};
 try {
  if(holder&&initial){holder.scrollTop=0;await pause();}
- for(let turn=0;turn<80;turn++){
+ for(let turn=0;turn<160;turn++){
   if(!valid())return {status:'wrong_page'};
   const batch=rows();
   if(!batch.length)return {status:'layout_changed',reason:'no_sku_rows'};
-  for(const [i,row] of batch.entries()){
-   const key=holder?row.getAttribute('data-row-key'):String(i);
-   const sku=row.innerText.split('￥')[0].replace(/\\s+/g,' ').trim();
-   const inputs=[...row.querySelectorAll('input[placeholder="请输入"]')];
-   if(!key||!sku||inputs.length!==1||!inputs[0].value||(holder&&!holder.contains(row)))
-    return {status:'layout_changed',reason:'price_input',sku,count:inputs.length};
-   const price=inputs[0].value, old=found.get(key);
-   if(old&&(old.sku!==sku||old.price!==price))return {status:'layout_changed',reason:'sku_drift'};
-   found.set(key,{sku,price});
+  const err=collectBatch(batch);
+  if(err)return err;
+  if(!holder)break;
+  if(holder.scrollTop+holder.clientHeight>=holder.scrollHeight-1){
+   const prevH=holder.scrollHeight, prevSize=found.size;
+   await pause();
+   const settleErr=collectBatch(rows());
+   if(settleErr)return settleErr;
+   if(holder.scrollHeight<=prevH&&found.size===prevSize&&holder.scrollTop+holder.clientHeight>=holder.scrollHeight-1)
+    break;
+   if(turn===159)return {status:'layout_changed',reason:'sku_scroll_incomplete'};
+   if(holder.scrollTop+holder.clientHeight>=holder.scrollHeight-1)continue;
   }
-  if(!holder||holder.scrollTop+holder.clientHeight>=holder.scrollHeight-1)break;
   const before=holder.scrollTop;
   holder.scrollTop+=Math.max(1,Math.floor(holder.clientHeight/2));
   await pause();
-  if(holder.scrollTop<=before||turn===79)return {status:'layout_changed',reason:'sku_scroll_incomplete'};
+  if(holder.scrollTop<=before||turn===159)return {status:'layout_changed',reason:'sku_scroll_incomplete'};
  }
 } finally {if(holder)holder.scrollTop=initial;}
 const out=[...found.values()];

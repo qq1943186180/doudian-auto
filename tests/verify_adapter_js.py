@@ -480,6 +480,16 @@ document.querySelectorAll=sel=>sel==='tr'?all.slice(holder.scrollTop/100,holder.
                        lambda d: [r['price'] for r in d['sku_rows']] == ['10', '11', '12', '13'],
                        page=('fxg.jinritemai.com', '/ffa/g/create', f'product_id={PID}'), stub=virtual))
 
+    scoped_virtual = virtual.replace(
+        "document.querySelectorAll=sel=>sel==='tr'?all.slice(holder.scrollTop/100,holder.scrollTop/100+2):[];",
+        "const sec={querySelectorAll:sel=>sel==='tr'?all.slice(holder.scrollTop/100,holder.scrollTop/100+2):[]};"
+        "const noise=[{innerText:'噪声行'+YEN,querySelectorAll:()=>[makeInput('999')]}];"
+        "document.querySelectorAll=sel=>sel==='#goodsEditScrollContainer-价格库存'?[sec]:(sel==='tr'?noise:[]);"
+    )
+    results.append(run('read_virtual_prices_scoped', extract(pages.read_sku_prices, {'product_id': PID}),
+                       lambda d: [r['price'] for r in d['sku_rows']] == ['10', '11', '12', '13'],
+                       page=('fxg.jinritemai.com', '/ffa/g/create', f'product_id={PID}'), stub=scoped_virtual))
+
     def check_sku_wrong_page(d):
         return d.get('status') == 'wrong_page'
 
@@ -828,6 +838,19 @@ skuSelection.querySelectorAll=s=>s==='button.sku-filter-button'?buttons:
                        lambda d: d['sku_rows'] == [{'sku': '单件>均码', 'source_price': '2'},
                                                   {'sku': '套装>均码', 'source_price': '10'}],
                        page=('detail.1688.com', '/offer/965251097615.html', ''), stub=axes))
+
+    disabled_axes = STUB_SOURCE + r"""
+let active=0;
+const buttons=[
+ {disabled:false,querySelector:()=>({innerText:'单件'}),classList:{contains:()=>active===0},click:()=>{active=0}},
+ {disabled:true,querySelector:()=>({innerText:'缺货色'}),classList:{contains:()=>false},click:()=>{throw new Error('disabled clicked')}},
+];
+skuSelection.querySelectorAll=s=>s==='button.sku-filter-button'?buttons:
+ s==='.transverse-filter'?[{}]:[mkItem('均码','¥2')];
+"""
+    results.append(run('read_source_skus_skips_disabled_axis', extract(pages.read_source_skus, {'source_product_id': '965251097615'}),
+                       lambda d: d['sku_rows'] == [{'sku': '单件>均码', 'source_price': '2'}] and d['disabled_axes'] == ['缺货色'],
+                       page=('detail.1688.com', '/offer/965251097615.html', ''), stub=disabled_axes))
 
     def check_source_wrong_offer(d):
         """页面上的 offer ID 与任务指定的不一致时必须拒绝，不能读成别人的规格。"""
