@@ -490,6 +490,63 @@ document.querySelectorAll=sel=>sel==='tr'?all.slice(holder.scrollTop/100,holder.
                        lambda d: [r['price'] for r in d['sku_rows']] == ['10', '11', '12', '13'],
                        page=('fxg.jinritemai.com', '/ffa/g/create', f'product_id={PID}'), stub=scoped_virtual))
 
+    rowspan_2d_base = STUB_OFFICIAL + r"""
+const holder={scrollTop:0,scrollHeight:400,clientHeight:200,contains:()=>true,getBoundingClientRect:()=>({top:0,bottom:200})};
+const mkTd=(cls,txt)=>({className:cls,innerText:txt,textContent:txt});
+const specs=[
+  ['140', '红色', 'S', '11.88', 0],
+  ['141', '红色', 'M', '12.88', 1],
+  ['142', '蓝色', 'S', '13.88', 2],
+  ['143', '蓝色', 'M', '14.88', 3],
+];
+const allRows=specs.map(([k,c,s,p,idx])=>({
+  className:'ecom-g-table-row',
+  innerText:s+YEN,
+  closest:()=>holder,
+  getAttribute:()=>k,
+  getBoundingClientRect:()=>({top:idx*100-holder.scrollTop,bottom:(idx+1)*100-holder.scrollTop}),
+  querySelectorAll:sel=>{
+    if(sel==='td[class*="attr-column-field_spec_"]')return [
+      mkTd('ecom-g-table-cell attr-column-field_spec_0',''),
+      mkTd('ecom-g-table-cell attr-column-field_spec_1',s),
+    ];
+    return [makeInput(p)];
+  },
+}));
+const mkOverlay=(label,top,bottom)=>({
+  className:'ecom-g-table-cell attr-column-field_spec_0',
+  innerText:label,
+  textContent:label,
+  getBoundingClientRect:()=>({top:top-holder.scrollTop,bottom:bottom-holder.scrollTop}),
+});
+globalThis.__overlays=[mkOverlay('红色',0,200), mkOverlay('蓝色',200,400)];
+const sec={querySelectorAll:sel=>{
+  if(sel==='tr')return allRows.slice(holder.scrollTop/100,holder.scrollTop/100+2);
+  if(sel==='tr.ecom-g-table-row-extra td[class*="attr-column-field_spec_"]')return globalThis.__overlays;
+  return [];
+}};
+document.querySelectorAll=sel=>sel==='#goodsEditScrollContainer-价格库存'?[sec]:[];
+"""
+    results.append(run('read_sku_prices_2d_rowspan_overlay',
+                       extract(pages.read_sku_prices, {'product_id': PID}),
+                       lambda d: (d.get('status') == 'ok'
+                                  and [r['sku'] for r in d['sku_rows']] == ['红色>S', '红色>M', '蓝色>S', '蓝色>M']
+                                  and [r['price'] for r in d['sku_rows']] == ['11.88', '12.88', '13.88', '14.88']),
+                       page=('fxg.jinritemai.com', '/ffa/g/create', f'product_id={PID}'),
+                       stub=rowspan_2d_base))
+
+    results.append(run('read_sku_prices_2d_overlay_ambiguous_fails',
+                       extract(pages.read_sku_prices, {'product_id': PID}),
+                       lambda d: d.get('status') == 'layout_changed' and d.get('reason') == 'spec_overlay_ambiguous',
+                       page=('fxg.jinritemai.com', '/ffa/g/create', f'product_id={PID}'),
+                       stub=rowspan_2d_base + "globalThis.__overlays.push(mkOverlay('青色',0,200));"))
+
+    results.append(run('read_sku_prices_2d_overlay_missing_fails',
+                       extract(pages.read_sku_prices, {'product_id': PID}),
+                       lambda d: d.get('status') == 'layout_changed' and d.get('reason') == 'spec_axis_missing',
+                       page=('fxg.jinritemai.com', '/ffa/g/create', f'product_id={PID}'),
+                       stub=rowspan_2d_base + "globalThis.__overlays=[];"))
+
     def check_sku_wrong_page(d):
         return d.get('status') == 'wrong_page'
 

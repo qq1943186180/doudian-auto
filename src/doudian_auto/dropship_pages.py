@@ -1060,10 +1060,13 @@ return {status:'ok',baseline_keys:[...new Set(keys)],pending_rows:srcOnly,
         return self._evaluate(code, page_name='复制历史页')
 
     def read_sku_prices(self, *, product_id):
-        """读官方页可见 SKU 行：行文本首段作 SKU 名，价格只取 input.value。
+        """读官方页可见 SKU 行：支持一维行与二维跨行浮层规格拼接，价格只取 input.value。
 
         不接收调用方预填的 sku_names：那会用「我期望看到什么」代替「页面实际有什么」。
         行文本里的 888888 是库存显示值，读它当价格就会误报异常。
+        二维合并表头里首列被设为 visibility:hidden，真正文案在
+        `tr.ecom-g-table-row-extra td.attr-column-field_spec_0` 浮层中按纵向坐标对齐，
+        按纵坐标匹配后用 `>` 拼接（如 `红色>S`），与 1688 源规格口径一致。
 
         sku_total_count 留 null：官方页表格可能虚拟滚动，而目前没有实抓到的独立总数计数。
         「价格填写进度 100%」只证明价格都填了，证明不了行已读全，不能当完整性依据。
@@ -1073,23 +1076,75 @@ return {status:'ok',baseline_keys:[...new Set(keys)],pending_rows:srcOnly,
 const valid=()=>{const u=new URL(location.href);return u.hostname==='fxg.jinritemai.com' &&
  u.pathname==='/ffa/g/create' && u.searchParams.get('product_id')===String(__PAYLOAD__.product_id);};
 if(!valid())return {status:'wrong_page'};
+const WSCHARS=String.fromCharCode(32,9,10,13,12288,160);
+const WSRE=new RegExp('['+WSCHARS+']*');
+const WSRE_G=new RegExp('['+WSCHARS+']+','g');
+const norm=s=>String(s||'').replace(WSRE_G,' ').trim();
 const sec=document.querySelectorAll('#goodsEditScrollContainer-价格库存');
 const scope=sec.length===1?sec[0]:document;
-const rows=()=>[...scope.querySelectorAll('tr')].filter(r=>r.innerText.includes('￥'));
+const rows=()=>[...scope.querySelectorAll('tr')].filter(r=>(r.innerText||'').includes('￥')&&!String(r.className||'').includes('ecom-g-table-row-extra'));
 const holder=rows()[0]?.closest?.('.ecom-g-table-tbody-virtual-holder');
 const initial=holder?.scrollTop;
 const pause=()=>new Promise(resolve=>setTimeout(resolve,220));
 const found=new Map();
+const deferred=new Set();
+const buildExtraMap=()=>{
+ const map=new Map();
+ for(const td of [...scope.querySelectorAll('tr.ecom-g-table-row-extra td[class*="attr-column-field_spec_"]')]){
+  const m=String(td.className||'').match(/attr-column-field_spec_([0-9]+)/);
+  if(!m||typeof td.getBoundingClientRect!=='function')continue;
+  const label=norm(td.innerText||td.textContent);
+  if(!label)continue;
+  const rect=td.getBoundingClientRect();
+  if(!(rect.bottom>rect.top))continue;
+  const idx=Number(m[1]);
+  if(!map.has(idx))map.set(idx,[]);
+  map.get(idx).push({label,top:rect.top,bottom:rect.bottom});
+ }
+ return map;
+};
 const collectBatch=batch=>{
+ const extraMap=buildExtraMap();
+ const holderRect=(holder&&typeof holder.getBoundingClientRect==='function')?holder.getBoundingClientRect():null;
  for(const [i,row] of batch.entries()){
   const key=holder?row.getAttribute('data-row-key'):String(i);
-  const sku=row.innerText.split('￥')[0].replace(/\\s+/g,' ').trim();
+  if(!key||(holder&&!holder.contains(row)))
+   return {status:'layout_changed',reason:'price_input',sku:'',count:0};
+  const specCells=[...row.querySelectorAll('td[class*="attr-column-field_spec_"]')]
+   .map(td=>{const m=String(td.className||'').match(/attr-column-field_spec_([0-9]+)/);return m?{idx:Number(m[1]),td}:null;})
+   .filter(Boolean)
+   .sort((a,b)=>a.idx-b.idx);
+  let sku='';
+  if(specCells.length){
+   const rowRect=typeof row.getBoundingClientRect==='function'?row.getBoundingClientRect():null;
+   const midY=rowRect?(rowRect.top+rowRect.bottom)/2:null;
+   const parts=[];
+   let skipRow=false;
+   for(const cell of specCells){
+    let label=norm(cell.td.innerText||cell.td.textContent);
+    if(!label){
+     const cands=(extraMap.get(cell.idx)||[]).filter(x=>midY!==null&&x.top-2<=midY&&midY<=x.bottom+2);
+     const labels=[...new Set(cands.map(x=>x.label))];
+     if(labels.length>1)return {status:'layout_changed',reason:'spec_overlay_ambiguous',key};
+     if(labels.length===1){label=labels[0];}
+     else if(found.has(key)){skipRow=true;break;}
+     else if(holderRect&&midY!==null&&(midY<holderRect.top||midY>holderRect.bottom)){deferred.add(key);skipRow=true;break;}
+     else return {status:'layout_changed',reason:'spec_axis_missing',key};
+    }
+    parts.push(label);
+   }
+   if(skipRow)continue;
+   sku=parts.join('>');
+  } else {
+   sku=norm(row.innerText.split('￥')[0]);
+  }
   const inputs=[...row.querySelectorAll('input[placeholder="请输入"]')];
-  if(!key||!sku||inputs.length!==1||!inputs[0].value||(holder&&!holder.contains(row)))
+  if(!sku||inputs.length!==1||!inputs[0].value)
    return {status:'layout_changed',reason:'price_input',sku,count:inputs.length};
   const price=inputs[0].value, old=found.get(key);
   if(old&&(old.sku!==sku||old.price!==price))return {status:'layout_changed',reason:'sku_drift'};
   found.set(key,{sku,price});
+  deferred.delete(key);
  }
  return null;
 };
@@ -1118,14 +1173,12 @@ try {
   if(holder.scrollTop<=before||turn===159)return {status:'layout_changed',reason:'sku_scroll_incomplete'};
  }
 } finally {if(holder)holder.scrollTop=initial;}
+if([...deferred].some(k=>!found.has(k)))return {status:'layout_changed',reason:'spec_axis_missing'};
 const out=[...found.values()];
 // 价格填写进度是页面上独立存在的计数：它证明每个 SKU 的价格都已填写。
 // 它不能证明行已读全（表格可能虚拟滚动），所以只作为核验的一个条件，
 // 缺它时核验层会停在 verification_pending，而不是直接判失败。
 const body=(document.body.innerText||'');
-// 空白用码点构造：Python 三引号里的 \\s 落成 JS 的 \\s（字面反斜杠+s），不是空白
-const WSRE=new RegExp('['+String.fromCharCode(32,9,10,13,12288,160)+']*');
-// RegExp 对象不能直接当字符串拼，要取 .source 才是正则源码
 const pm=body.match(new RegExp('价格填写进度'+WSRE.source+'([0-9]+)%'));
 return {status:'ok',product_id:String(__PAYLOAD__.product_id),
  sku_rows:out,sku_row_count:out.length,sku_total_count:null,

@@ -1174,3 +1174,62 @@ def test_readback_only_reloads_manual_attributes_checklist_for_draft(tmp_path, m
                             read_json(job / 'state.json'), read_json(job / 'manifest.json'))
     assert out['stage'] == 'copy_confirmed'
     assert out['manual_attributes']['missing_count'] == 1
+
+
+def test_verify_target_readback_2d_joined_skus_exact_and_swap_check(tmp_path):
+    job = _confirm_job(tmp_path, expected={'红色>S': '1.6', '红色>M': '2.3', '蓝色>S': '1.6', '蓝色>M': '3.0'})
+    write_json(job / 'manifest.json', {
+        'source_product_id': '966662516070',
+        'price_input': {'multiplier': '2', 'addition': '7'},
+    })
+    write_json(job / 'configuration-audit.json', {
+        'matches_target': True,
+        'target': {
+            'pricePercent': '200', 'priceAdd': '7', 'shelf_mode': '放入仓库',
+            'priceDecimalDiyValue': '88',
+            'pricing_mode': {
+                'priceDecimalType': 'priceDecimal', 'priceDecimal': '手动设置',
+                'postFeePrice1688AddType': '1', 'postFeePrice1688AddPercent': '120.00',
+                'freightToProvince': '北京市',
+            },
+        },
+        'after': {
+            'pricePercent': '200', 'priceAdd': '7', 'shelf_mode': '放入仓库',
+            'priceDecimalDiyValue': '88',
+            'pricing_mode': {
+                'priceDecimalType': 'priceDecimal', 'priceDecimal': '手动设置',
+                'postFeePrice1688AddType': '1', 'postFeePrice1688AddPercent': '120.00',
+                'freightToProvince': '北京市',
+            },
+        },
+    })
+    sku_rows = [
+        {'sku': '红色>S', 'price': '15.68'},
+        {'sku': '红色>M', 'price': '16.68'},
+        {'sku': '蓝色>S', 'price': '15.68'},
+        {'sku': '蓝色>M', 'price': '18.68'},
+    ]
+    report = verify_target_readback(
+        job, product_id=LIVE_TARGET, sku_rows=sku_rows, sku_total_count=None,
+        price_progress=100, review_status=None,
+        platform_review_status='已下架', platform_review_source='doudian_product_list',
+    )
+    assert report['stage'] == 'copy_confirmed'
+    assert report['price_check']['ok'] is True
+    assert report['price_check']['freight_inference']['source_fee_inferred'] == '4.00'
+
+    # Swapping prices across identical SKU keys must still fail.
+    swapped = [
+        {'sku': '红色>S', 'price': '15.68'},
+        {'sku': '红色>M', 'price': '18.68'},
+        {'sku': '蓝色>S', 'price': '15.68'},
+        {'sku': '蓝色>M', 'price': '16.68'},
+    ]
+    blocked = verify_target_readback(
+        job, product_id=LIVE_TARGET, sku_rows=swapped, sku_total_count=None,
+        price_progress=100, review_status=None,
+        platform_review_status='已下架', platform_review_source='doudian_product_list',
+    )
+    assert blocked['stage'] == 'verification_pending'
+    assert any('价格公式核对未通过' in b for b in blocked['blockers'])
+    assert read_json(job / 'blocked-readback.json')['price_check']['ok'] is False
