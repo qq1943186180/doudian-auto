@@ -2,10 +2,12 @@
 
 🔴 **出图强制约定（2026-12-12 切换 Banana 3）**：抖店新品及单品改版出图**一律使用 Vertex AI Nano Banana 3（`gemini-nano-banana-3`，`TB_AUTO_IMAGE_CHANNEL=vertex`，`visual_review` provenance 为 `vertex-nano-banana-3`）**，通过 `tb-auto` 分发包或 `scripts/banana3_image_gen.py` 生成；`web-gpt-ego`（ChatGPT 网页）仅作历史记录/兜底保留，**禁止调内置 ImageGen / Kimi WebBridge**。出图成本归入 GCP `$300` 赠金（硬上限 `$280/月`）。详见用户级 `MEMORY.md`。
 
-⚠️ **Vertex ADC 过期阻塞（2026-12-13 21:01 实测发现）**：主机（`LI`）与 E5 的 `application_default_credentials.json` OAuth refresh token 均已失效（`invalid_grant: Token has been expired or revoked.`），导致 `scripts/banana3_image_gen.py`（及依赖 Vertex 生图的新品槽位生成）均返回 `AUTH_REQUIRED`；需用户手动重执行 `gcloud auth application-default login` 并同步至 E5。
-
 ## 当前现场
 
+- 2026-12-14 12:27 · Antigravity · T-20261214-002 / [194-229](https://linear.app/1943186180/issue/194-229) · done（Vertex AI ADC 恢复同步至 E5 + `687738408517` 重绘发布核验；按用户指令保留 `949404027846`/`831894251402`/`792423997246` 暂不处理）。
+  - Vertex AI ADC：已将本机新授权的 `application_default_credentials.json` 安全同步至 E5 锁定仅 `Administrator`/`SYSTEM` 权限，`banana3_image_gen.py --health` 返回 `Vertex AI 就绪`。
+  - `687738408517` → `3859313314454700216`：通过 E5 `gemini-nano-banana-3` 参照 `main_1.jpg` 生成单件蓝色毛绒生日帽 `main_5_single.jpg`（`sha256=19875b29...`，视觉复核单件/无围兜杂字），确认 `已下架` + `warehouse_selected=true` 后依法 `abandon` 旧单 `e061d03fba03`，以 `main_1..4 + main_5_single` 与去「套装」标题（`宠物生日帽围兜猫咪狗狗派对饰品多款可选四季通用`）上传重提（新任务 `3859313314454700216-d213a696bd28` 停在 `uploaded`）。因 `main_1..4` 仍含帽+围兜同框图且标题含「围兜」而最低价 SKU 为单顶帽子（`¥17.88` vs 7 件套 `¥33.88`），仍触发抖店 `platform_validation`【低价SKU作弊】拦截；按「零改商业 SKU/价格」及暂存规则留置 `bundle_review_required`。
+  - E5 终盘（`status`）：`warehouse_verified=10 / blocked=4 / manual_attributes_required=2 / bundle_review_required=2 / settings_verified=1`、`unknown_items=[]`、`circuit_breaker.tripped=false`、`daily_quotas=1/10`、`eligible_pack_count=2`（`971222653494`、`998215124271`）。
 - 2026-12-14 11:16 · Antigravity · T-20261214-001 / [194-229](https://linear.app/1943186180/issue/194-229) · done（修复二维 `rowspan` 表格读回 `dropship_sku_duplicate` 并部署 E5 + 解卡 `966662516070` + 4 件历史读回）。
   - 代码修复 `3ba1cb1`（[dropship_pages.py](src/doudian_auto/dropship_pages.py)、[verify_adapter_js.py](tests/verify_adapter_js.py)、[test_dropship.py](tests/test_dropship.py)）：`read_sku_prices` 识别抖店虚拟表格内 `tr.ecom-g-table-row-extra td.attr-column-field_spec_*` 纵向坐标浮层并按 `>` 拼接多维规格名（保留歧义/缺失/越界安全门，Zero 反斜杠）。本机 `52/52` JS + `111 passed` + `128/128` npm 通过；E5 部署后 `111 passed` + `52/52` JS 通过。
   - 解卡 `966662516070` → `3859385190732398867`：新版完整读回全部 20 个二维 SKU（`民族风大红色围巾>S-...` 等）、公式 `.88` + 反推运费 `4.00/+4.80` `copy_confirmed`，完成只入仓图文发布 `3859385190732398867-b758328076fa` → `saved`（列表 `已下架`），记为今日第 1 件 `warehouse_verified`（`unknown_items=[]`）。
