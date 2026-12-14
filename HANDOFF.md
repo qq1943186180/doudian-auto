@@ -6,6 +6,12 @@
 
 ## 当前现场
 
+- 2026-12-14 11:16 · Antigravity · T-20261214-001 / [194-229](https://linear.app/1943186180/issue/194-229) · done（修复二维 `rowspan` 表格读回 `dropship_sku_duplicate` 并部署 E5 + 解卡 `966662516070` + 4 件历史读回）。
+  - 代码修复 `3ba1cb1`（[dropship_pages.py](src/doudian_auto/dropship_pages.py)、[verify_adapter_js.py](tests/verify_adapter_js.py)、[test_dropship.py](tests/test_dropship.py)）：`read_sku_prices` 识别抖店虚拟表格内 `tr.ecom-g-table-row-extra td.attr-column-field_spec_*` 纵向坐标浮层并按 `>` 拼接多维规格名（保留歧义/缺失/越界安全门，Zero 反斜杠）。本机 `52/52` JS + `111 passed` + `128/128` npm 通过；E5 部署后 `111 passed` + `52/52` JS 通过。
+  - 解卡 `966662516070` → `3859385190732398867`：新版完整读回全部 20 个二维 SKU（`民族风大红色围巾>S-...` 等）、公式 `.88` + 反推运费 `4.00/+4.80` `copy_confirmed`，完成只入仓图文发布 `3859385190732398867-b758328076fa` → `saved`（列表 `已下架`），记为今日第 1 件 `warehouse_verified`（`unknown_items=[]`）。
+  - 其余 4 件历史二维商品只读 `dropship verify` 全部无 `dropship_sku_duplicate` 异常，完整读回各自真实 SKU 数与价格区间：`1047406269029`（20 SKU `¥26.36`）、`1081145717857`（30 SKU `¥16.88–¥24.88`）、`720521321170`（4 SKU `¥27.88–¥29.88`）、`1082206541802`（9 SKU `¥49.92–¥89.92`），均 `已下架`/`warehouse_selected=true`，但因历史铺货期仅采集了单色 `expected_skus`（5/2/2/3 行），现如实停在 `verification_pending`（`SKU 数量不一致`）并保持未放行。
+  - 只读复核 `949404027846`（`3859379890826641923`，14 SKU）：`copy_confirmed`、`warehouse_selected=true`，抖店列表状态为 `审核驳回`（`2026/12/13 20:36:59`），昨晚挂机守门正确拦下未推入仓。
+  - Vertex AI ADC（本机与 E5）仍待用户在浏览器交互完成一次 `gcloud auth application-default login` 后再同步 E5 重跑 `687738408517` 单件 `main_5.jpg`。
 - 2026-12-13 21:17 · Antigravity · T-20261213-169 / [194-229](https://linear.app/1943186180/issue/194-229) · done（E5 实机清理与历史读回补全；全程严格保持只入仓、零修改商业 SKU/价格/类目）。当前 E5 `stage_counts`: `warehouse_verified=9 / blocked=4 / manual_attributes_required=2 / bundle_review_required=2`，`circuit_breaker.tripped=false`，零商品 `售卖中`：
   - `1036688115198` → `3859069605016371293`（藤编猫窝）：先诊断 12-12 `before.json` 唯一差异为平台新增横幅 `主图视频 一键生成`（`live_title == before_title`，`warehouse_selected=true`），依法 `abandon` 旧 `editing` 任务 `3859069605016371293-7a2e512562e4`，重跑全量发布新任务 `3859069605016371293-bc69ae8d742a` 得 `stage='saved'` / `verified=true`，列表 `审核中`，消除伪入仓 `media_not_saved` 缺口。
   - `1086856321158` → `3859119398828769809`（宠物围脖）：按 `5ca797e` 新公式只读 `dropship verify` 通过（7 SKU，`19.68/21.68/22.68`，反推来源运费 `4.00` + 加价 `4.80` 到北京市，`已下架`），完成 `3859119398828769809-c2c24398b48d` 图文发布 `saved`（列表 `已下架`），晋级 `warehouse_verified`。
