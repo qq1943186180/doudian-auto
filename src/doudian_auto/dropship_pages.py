@@ -444,6 +444,8 @@ const original=buttons().findIndex(b=>b.classList.contains('active'));
 if(names.length&&(original<0||names.some(n=>!n)||new Set(names).size!==names.length||
  sel.querySelectorAll('.transverse-filter').length!==1||names.length>100))
  return {status:'layout_changed',reason:'sku_axis_ambiguous'};
+const hasSoldoutNotice=()=>[...sel.querySelectorAll('span.show-soldout-info')].some(
+ e=>/已售罄/.test(e.innerText||'')||(typeof e.querySelector==='function'&&!!e.querySelector('[i18n="showSelloutItems"]')));
 const itemSig=items=>items.map(item=>{
  const lb=item.querySelector('span.item-label');
  const pr=item.querySelectorAll('span.item-price-stock')[0];
@@ -468,10 +470,13 @@ for(const axis of (names.length?names:[''])){
     const act=buttons().filter(x=>x.classList.contains('active'));
     if(act.length!==1||label(act[0])!==axis||location.href!==u.href)continue;
     const curItems=[...sel.querySelectorAll('div.expand-view-item')];
-    if(!curItems.length)continue;
-    const curSig=itemSig(curItems);
+    const soldoutOnly=!curItems.length&&hasSoldoutNotice();
+    if(!curItems.length&&!soldoutOnly)continue;
+    const curSig=soldoutOnly?'__SOLDOUT_AXIS__':itemSig(curItems);
     if(curSig===lastSig)sameSig++;else {lastSig=curSig;sameSig=1;}
-    if((curItems[0]!==prevFirst||curSig!==prevSig)||(sameSig>=2&&elapsed>=300))break;
+    if(soldoutOnly){
+     if(sameSig>=2&&elapsed>=300)break;
+    } else if((curItems[0]!==prevFirst||curSig!==prevSig)||(sameSig>=2&&elapsed>=300))break;
    }
   }
   const active=buttons().filter(x=>x.classList.contains('active'));
@@ -479,7 +484,10 @@ for(const axis of (names.length?names:[''])){
    return {status:'layout_changed',reason:'sku_axis_unsettled'};
  }
 const items=[...sel.querySelectorAll('div.expand-view-item')];
-if(!items.length)return {status:'layout_changed',reason:'sku_item_missing'};
+if(!items.length){
+ if(axis&&hasSoldoutNotice()){disabledAxes.push(axis);continue;}
+ return {status:'layout_changed',reason:'sku_item_missing'};
+}
 for(const item of items){
  const label=item.querySelector('span.item-label');
  if(!label)return {status:'layout_changed',reason:'sku_label_missing'};

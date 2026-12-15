@@ -909,6 +909,41 @@ skuSelection.querySelectorAll=s=>s==='button.sku-filter-button'?buttons:
                        lambda d: d['sku_rows'] == [{'sku': '单件>均码', 'source_price': '2'}] and d['disabled_axes'] == ['缺货色'],
                        page=('detail.1688.com', '/offer/965251097615.html', ''), stub=disabled_axes))
 
+    soldout_collapsed_axes = STUB_SOURCE + r"""
+let active=0;
+const buttons=[
+ {disabled:false,querySelector:()=>({innerText:'绿色'}),classList:{contains:()=>active===0},click:()=>{active=0}},
+ {disabled:false,querySelector:()=>({innerText:'黑色'}),classList:{contains:()=>active===1},click:()=>{active=1}},
+];
+skuSelection.querySelectorAll=s=>{
+ if(s==='button.sku-filter-button')return buttons;
+ if(s==='.transverse-filter')return [{}];
+ if(s==='div.expand-view-item')return active===0?[mkItem('150CM','¥17')]:[];
+ if(s==='span.show-soldout-info')return active===1?[{innerText:'展开已售罄商品'}]:[];
+ return [];
+};
+"""
+    results.append(run('read_source_skus_skips_soldout_collapsed_axis', extract(pages.read_source_skus, {'source_product_id': '965251097615'}),
+                       lambda d: d['status'] == 'ok' and d['sku_rows'] == [{'sku': '绿色>150CM', 'source_price': '17'}] and d['disabled_axes'] == ['黑色'],
+                       page=('detail.1688.com', '/offer/965251097615.html', ''), stub=soldout_collapsed_axes))
+
+    missing_without_soldout = STUB_SOURCE + r"""
+let active=0;
+const buttons=[
+ {disabled:false,querySelector:()=>({innerText:'绿色'}),classList:{contains:()=>active===0},click:()=>{active=0}},
+ {disabled:false,querySelector:()=>({innerText:'黑色'}),classList:{contains:()=>active===1},click:()=>{active=1}},
+];
+skuSelection.querySelectorAll=s=>{
+ if(s==='button.sku-filter-button')return buttons;
+ if(s==='.transverse-filter')return [{}];
+ if(s==='div.expand-view-item')return active===0?[mkItem('150CM','¥17')]:[];
+ return [];
+};
+"""
+    results.append(run('read_source_skus_missing_without_soldout_fails_closed', extract(pages.read_source_skus, {'source_product_id': '965251097615'}),
+                       lambda d: d['status'] == 'layout_changed' and d['reason'] == 'sku_item_missing',
+                       page=('detail.1688.com', '/offer/965251097615.html', ''), stub=missing_without_soldout))
+
     def check_source_wrong_offer(d):
         """页面上的 offer ID 与任务指定的不一致时必须拒绝，不能读成别人的规格。"""
         return d.get('status') == 'wrong_page'
