@@ -70,7 +70,22 @@ export async function runEgo(request) {
     else fail('ego_session_finished','Use a new session after completing this TaskSpace.');
   }
   state.runId??=runId;
-  const task=await taskSpace(state.spaceId??('doudian-auto '+session+' '+(state.runId??'')));
+  let task;
+  try {
+    task=await taskSpace(state.spaceId??('doudian-auto '+session+' '+(state.runId??'')));
+  } catch(error) {
+    // Only a new unattended probe may replace a closed, empty space. Never
+    // retry a Page operation or redirect a saved draft to a different tab.
+    const missing='taskSpace: Task space '+state.spaceId+' was not found (it may have been closed or deleted).';
+    if(session!=='e5-doudian-autopilot'||action!=='navigate'||
+       args.url!=='https://v2-dd.chengji-inc.com/selection/opportunity_product'||
+       !runId||!state.runId||runId===state.runId||!Number.isSafeInteger(state.spaceId)||
+       state.active||state.cleanup||state.capture!==false||
+       !state.pages||Object.keys(state.pages).length||!state.requests||Object.keys(state.requests).length||
+       error.inputDispatched||error.mayHaveLateEffects||!String(error.message).startsWith(missing))throw error;
+    task=await createTaskSpace('doudian-auto '+session+' '+runId);
+    state={pages:{},requests:{},capture:false,runId};
+  }
   state.spaceId=task.spaceId;
   state.active??='p1';
   await save();

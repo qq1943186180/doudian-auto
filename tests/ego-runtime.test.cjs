@@ -60,6 +60,45 @@ async function fixture(t) {
   return {run:(action,args={})=>runEgo({action,args,statePath,session:'test'}),calls,statePath,page,task};
 }
 
+test('missing idle space only recovers a fresh Miaoshou session probe',async t=>{
+  const f=await fixture(t), {runEgo}=await runtime;
+  const url='https://v2-dd.chengji-inc.com/selection/opportunity_product';
+  const idle={spaceId:13,runId:'old',pages:{},requests:{},capture:false};
+  const probe={statePath:f.statePath,session:'e5-doudian-autopilot',action:'navigate',args:{url},runId:'new'};
+  const message='taskSpace: Task space 13 was not found (it may have been closed or deleted).';
+  let error=new Error(message);
+  global.taskSpace=async()=>{throw error;};
+  const created=[];
+  global.createTaskSpace=async name=>{created.push(name);return f.task;};
+  t.after(()=>{delete global.createTaskSpace;});
+  for(const [state,req,err] of [
+    [{},{runId:'old'}],[{active:'p1'},{}],[{pages:{draft:'p1'}},{}],
+    [{capture:true},{}],[{requests:{r1:{}}},{}],[{},{session:'other'}],
+    [{},{action:'click'}],[{},{action:'upload'}],[{},{action:'list_tabs'}],
+    [{},{args:{url:'https://fxg.jinritemai.com/product/edit'}}],
+    [{},{},new Error('taskSpace: Task space 99 was not found (it may have been closed or deleted).')],
+    [{},{},Object.assign(new Error(message),{mayHaveLateEffects:true})],
+    [{},{},Object.assign(new Error(message),{inputDispatched:true})],
+  ]){
+    const before=JSON.stringify({...idle,...state});
+    await fs.writeFile(f.statePath,before);
+    error=err||new Error(message);
+    await assert.rejects(runEgo({...probe,...req}),e=>e===error);
+    assert.equal(await fs.readFile(f.statePath,'utf8'),before);
+  }
+  await fs.writeFile(f.statePath,JSON.stringify({...idle,cleanup:{phase:'finishing'}}));
+  await assert.rejects(runEgo(probe),e=>e.code==='ego_cleanup_unknown');
+  assert.deepEqual(created,[]);
+  error=new Error(message);
+  await fs.writeFile(f.statePath,JSON.stringify(idle));
+  await runEgo(probe);
+  assert.deepEqual(created,['doudian-auto e5-doudian-autopilot new']);
+  assert.deepEqual(f.calls,[url]);
+  const saved=JSON.parse(await fs.readFile(f.statePath,'utf8'));
+  assert.equal(saved.spaceId,8);
+  assert.equal(saved.runId,'new');
+});
+
 for(const moved of [false,true])test('image slot pointer preserves measured coordinates; moved='+moved,async t=>{
   const f=await fixture(t);let observations=0,inputs=[];
   f.page.evaluate=async()=>++observations===1?
